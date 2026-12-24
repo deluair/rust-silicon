@@ -1,4 +1,4 @@
-"""Binary hygiene, NEON verification, codesign, and zero-private-path-leak tests."""
+"""Binary hygiene, full-disassembly reg-31 safety, NEON verification, codesign, and zero-leak tests."""
 
 from __future__ import annotations
 
@@ -10,8 +10,18 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 ARM_BIN = ROOT / "dist" / "rust_arm64"
 MAX_BINARY_BYTES = 65_536
 
+# Private host paths, personal emails (excluding GitHub noreply), and local machine usernames
 PRIVATE_PATH_RE = re.compile(r"/Users/[A-Za-z0-9_.-]+|/Volumes/[A-Za-z0-9_.-]+")
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+PRIVATE_USER_RE = re.compile(r"\b(ratna|mddeluairhossen|dulalm[45]|macmini|agentbox[23]?)\b", re.IGNORECASE)
 TEXT_SUFFIXES = {".py", ".c", ".h", ".sh", ".md", ".json", ".toml", ".txt", ".csv"}
+
+# Register-31 encoding bug patterns (e.g. `sub x2, x14, xzr` when SP=31 was passed to shifted-reg ALU)
+FORBIDDEN_REG31_PATTERNS = [
+    re.compile(r"\b(add|sub|adds|subs|orr|and|eor)\s+x\d+,\s*x\d+,\s*xzr\b"),
+    re.compile(r"\bmov\s+x\d+,\s*xzr\b"),
+    re.compile(r"\b(add|adds|orr|and|eor)\s+x\d+,\s*xzr,\s*x\d+\b"),
+]
 
 
 def test_binary_exists_and_size_budget() -> None:
@@ -31,7 +41,7 @@ def test_valid_codesign() -> None:
     assert proc.returncode == 0, f"codesign verification failed:\n{proc.stdout}\n{proc.stderr}"
 
 
-def test_neon_opcodes_and_no_mov_sp_bug() -> None:
+def test_neon_opcodes_and_full_disassembly_reg31_hygiene() -> None:
     dis = subprocess.check_output(["otool", "-tvj", str(ARM_BIN)], text=True)
     lines = dis.splitlines()
 
@@ -45,16 +55,23 @@ def test_neon_opcodes_and_no_mov_sp_bug() -> None:
     assert len(svc_lines) >= 4, f"Expected direct XNU svc #0x80 syscalls, found {len(svc_lines)}"
     assert len(cntvct_lines) >= 4, f"Expected CNTVCT_EL0 timing reads, found {len(cntvct_lines)}"
 
-    # CRITICAL ARM64 BUG GUARD: ensure ZERO `mov x*, sp` in entry prologue (first 40 instructions)
+    # CRITICAL ARM64 REG-31 BUG GUARD: scan the ENTIRE disassembly (every instruction, not just prologue!)
     insn_lines = [ln for ln in lines if re.match(r"^[0-9a-f]{16}\t", ln)]
-    prologue = insn_lines[:40]
-    bad_sp = [ln for ln in prologue if re.search(r"\bmov\tx\d+,\s*sp\b", ln)]
-    assert not bad_sp, f"Detected forbidden `mov x*, sp` in entry prologue:\n{bad_sp}"
+    assert len(insn_lines) >= 1000, f"Unexpectedly short disassembly: {len(insn_lines)} instructions"
+
+    bad_reg31 = []
+    for ln in insn_lines:
+        for pat in FORBIDDEN_REG31_PATTERNS:
+            if pat.search(ln):
+                bad_reg31.append(ln)
+                break
+    assert not bad_reg31, "Detected forbidden register-31 (SP/XZR) bug in disassembly:\n" + "\n".join(bad_reg31)
 
 
-def test_zero_private_paths_and_no_github_workflows() -> None:
+def test_zero_private_leaks_and_no_github_workflows() -> None:
     assert not (ROOT / ".github" / "workflows").exists(), ".github/workflows must not exist (CI is local)"
     leaks = []
+    self_rel = pathlib.Path("tests/test_binary_hygiene.py")
     for p in ROOT.rglob("*"):
         if not p.is_file():
             continue
@@ -63,10 +80,14 @@ def test_zero_private_paths_and_no_github_workflows() -> None:
             continue
         if p.suffix.lower() not in TEXT_SUFFIXES:
             continue
+        if rel == self_rel:
+            continue
         txt = p.read_text(encoding="utf-8", errors="ignore")
-        for m in PRIVATE_PATH_RE.finditer(txt):
-            # Ignore the regex pattern itself in this test file
-            if rel == pathlib.Path("tests/test_binary_hygiene.py"):
-                continue
-            leaks.append(f"{rel}: {m.group(0)}")
-    assert not leaks, "Found private host path leaks:\n" + "\n".join(leaks)
+        for label, pat in (
+            ("private-path", PRIVATE_PATH_RE),
+            ("email", EMAIL_RE),
+            ("private-user", PRIVATE_USER_RE),
+        ):
+            for m in pat.finditer(txt):
+                leaks.append(f"{rel} [{label}]: {m.group(0)}")
+    assert not leaks, "Found private leaks:\n" + "\n".join(leaks)

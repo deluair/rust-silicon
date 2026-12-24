@@ -5,9 +5,9 @@ Uses independent dense NumPy/SciPy algorithms:
     for Newton-Kantorovich iterations (no Sherman-Morrison algebra).
   - Independent `scipy.optimize.minimize` (BFGS with exact dense-IFT gradient)
     for MLE verification.
-  - Independent Hotz-Miller (1993) 1-step finite-dependence CCP inversion and
+  - Independent Hotz-Miller (1993) 2-step finite-dependence CCP inversion (2nd stage) and
     `scipy.optimize.minimize` pseudo-MLE.
-  - Full 500-point cold-start profile-likelihood sweep.
+  - Full 500-point cold-start joint likelihood grid sweep.
 """
 
 from __future__ import annotations
@@ -277,7 +277,7 @@ def run_oracle(inp: dict) -> dict:
     W_u = m_u + np.log(np.exp(v0_u - m_u) + np.exp(v1_u - m_u))
     bellman_max_res = float(np.max(np.abs(ev_mle - P @ W_u)))
 
-    # 2. Hotz-Miller (1993) 1-step finite-dependence CCP inversion & pseudo-MLE
+    # 2. Hotz-Miller (1993) 2-step finite-dependence CCP inversion (2nd stage) & pseudo-MLE
     t1 = time.perf_counter()
     dev_hm = P_centered @ (-np.log(p1_rf))
 
@@ -308,7 +308,7 @@ def run_oracle(inp: dict) -> dict:
     hm_fd_max_err = float(np.max(np.abs((ev_mle - ev_mle[0]) - dev_hm_mle)))
     t_hm_ms = (time.perf_counter() - t1) * 1000.0
 
-    # 3. 500-point cold-start profile-likelihood sweep
+    # 3. 500-point cold-start joint likelihood grid sweep
     t2 = time.perf_counter()
     sweep_ll = np.empty(K, dtype=np.float64)
     sweep_ev0 = np.empty(K, dtype=np.float64)

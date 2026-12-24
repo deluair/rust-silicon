@@ -2,11 +2,14 @@
 
 ![rust-silicon header](assets/header.jpg)
 
-**Rust (1987) Nested Fixed-Point (NFXP) Dynamic Discrete Choice Bellman Contraction, Banded Sherman-Morrison Newton-Kantorovich, and Hotz-Miller (1993) CCP Inversion in Raw ARM64 + 128-bit NEON Machine Code.**
+**Rust (1987) Nested Fixed-Point (NFXP) Dynamic Discrete Choice Bellman Contraction, Banded Sherman-Morrison Newton-Kantorovich, and Hotz-Miller (1993) 2-Step CCP Inversion in Raw ARM64 + 128-bit NEON Machine Code.**
 
 `dist/rust_arm64` is a **16,631-byte (16.2 KiB)** standalone, ad-hoc signed macOS ARM64 Mach-O executable emitted directly from Python as raw 32-bit AArch64 instruction words — **zero compiler, zero assembler, zero linker, zero `libc`, zero `libm`, zero `libSystem` calls** (`nm -u` is empty; all I/O uses direct XNU `svc #0x80` kernel traps).
 
-On the canonical **Rust (1987) Harold Zurcher Madison Metro Bus Engine Replacement dataset** (`8,156` monthly transitions across `104` buses in Groups 1–4, `60` replacements, `90` mileage bins of `5,000` miles, $\beta = 0.9999$), `dist/rust_arm64` runs **1.21–1.23× faster than a matched-algorithm `clang -O3 -mcpu=native` C99 binary** and **41–464× faster than an independent dense Python/SciPy oracle**, achieving **Parity Class A** (`< 1e-11` max absolute error on both `EV(x)` and `LL`, `0.0` bit-identical difference on Hotz-Miller `LL`).
+On the canonical **Rust (1987) Harold Zurcher Madison Metro Bus Engine Replacement dataset** (`data1234.csv`, Groups 1–4: `8,156` monthly transitions across `104` buses, `60` replacements, `90` mileage bins of `5,000` miles, $\beta = 0.9999$), benchmarked on **Apple M5**:
+- **Matches** a controlled hand-vectorized `<arm_neon.h>` `clang -O3 -mcpu=native` C99 baseline (`baselines/c/rust_c_simd.c`) at **1.00–1.06×** (`4.63 ms` vs `4.66 ms` on the 500-point joint likelihood grid), confirming that inline 128-bit NEON `exp`/`log` is the primary driver of the gain over scalar `libm`.
+- Runs **1.13–1.59× faster** than a matched-algorithm scalar-`libm` `clang -O3 -mcpu=native` C99 baseline (`baselines/c/rust_c.c`) and **62× faster** on the 500-point joint likelihood grid (**68.4×** end-to-end) than an independent dense Python/SciPy oracle (`baselines/python/rust_oracle.py`).
+- Achieves dynamically verified **Parity Class A** against all three baselines (`7.28e-12` max abs / `5.10e-15` max rel on `EV[90]`, `1.14e-13` max abs on `mle_ll`, `3.58e-12` max abs on `sweep_ll[500]`, `1.58e-14` max rel on `sweep_ev0[500]`).
 
 ![rust-silicon benchmark and hazard](assets/rust_benchmark.png)
 
@@ -14,109 +17,122 @@ On the canonical **Rust (1987) Harold Zurcher Madison Metro Bus Engine Replaceme
 
 ## 1. Econometric Architecture
 
-Let $x \in \{0, 1, \dots, 89\}$ denote discretized bus mileage (5,000-mile bins), $c(x; \theta_1) = 0.001\,\theta_1 x$ the monthly linear operating/maintenance cost, $RC$ the engine replacement cost, $\beta = 0.9999$, and $P \in \mathbb{R}^{90 \times 90}$ the empirical upper-banded mileage transition matrix ($p_0 = 2875/8156$, $p_1 = 5184/8156$, $p_2 = 97/8156$).
+Let $x \in \{0, 1, \dots, 89\}$ denote discretized bus mileage (5,000-mile bins), $c(x; \theta_1) = 0.001\,\theta_1 x$ the monthly linear operating/maintenance cost, $RC$ the engine replacement cost, $\beta = 0.9999$, and $P \in \mathbb{R}^{90 \times 90}$ the empirical upper-banded mileage transition matrix ($p_0 = 2875/8156$, $p_1 = 5184/8156$, $p_{2+} = 97/8156$; see Section 2 regarding the two `dx > 2` transitions pooled into `2+`).
 
 1. **Centered Bellman Contraction (Rust 1987, §4; Iskhakov et al. 2016):**
-   Write $EV(x) = EV(0) + \tilde{e}(x)$ with $\tilde{e}(0) = 0$. The centered fixed-point equation removes the $1/(1-\beta) = 10^4$ level ill-conditioning:
+   Write $EV(x) = EV(0) + \tilde{e}(x)$ with $\tilde{e}(0) = 0$. Centering removes the $1/(1-\beta) = 10^4$ level ill-conditioning:
    $$\tilde{e}(x) = (P \tilde{W}(\tilde{e}))(x) - (P \tilde{W}(\tilde{e}))(0), \qquad \tilde{W}(x) = \max(v_0(x), -RC) + \log\!\left(1 + \exp(-|v_0(x) + RC|)\right)$$
-   where $v_0(x) = -c(x) + \beta \tilde{e}(x)$. At convergence ($|\tilde{e} - T(\tilde{e})|_\infty < 10^{-14}$), the exact uncentered expected value function is recovered in closed form: $EV(0) = (P\tilde{W})(0)/(1-\beta)$ and $EV(x) = EV(0) + \tilde{e}(x)$.
-   In `dist/rust_arm64`, both `exp` and `log` are implemented in branchless 128-bit NEON FP64 SIMD (`v*.2d`, 4 states/iter via two interleaved FMA chains; `< 5e-16` relative error, zero `libm`).
+   where $v_0(x) = -c(x) + \beta \tilde{e}(x)$. At convergence ($|\tilde{e} - T(\tilde{e})|_\infty < 10^{-14}$), the uncentered expected value function is recovered in closed form: $EV(0) = (P\tilde{W})(0)/(1-\beta)$ and $EV(x) = EV(0) + \tilde{e}(x)$.
+   In `dist/rust_arm64`, both `exp` and `log` run in branchless 128-bit NEON FP64 SIMD (`v*.2d`, 4 states/iter via two interleaved FMA chains, zero `libm`). Independently verified accuracy domains (`tests/test_parity.py`):
+   - `_exp_2d`: valid on $x \in (-708.0, 708.0]$ with `< 5e-16` max relative error (`~3.2e-16` tested); inputs $x \le -708.0$ flush cleanly to `0.0` (where $e^{-708} \approx 3.31\times 10^{-308}$) and $x > 708.0$ clamp at `708.0`.
+   - `_log_2d`: valid on positive normal IEEE-754 doubles $[2^{-1022}, 10^{307}]$ with `< 5e-16` max relative error (`~4.4e-16` tested; $\log(1.0) = 0.0$ exact). Callers validate positive finite inputs before invoking `_log_2d`.
 
 2. **Exact $O(S)$ Banded Sherman-Morrison Newton-Kantorovich Solver:**
    Differentiating $\tilde{F}(\tilde{e}) = \tilde{e} - (P - \mathbf{1} p_{0,\cdot}^\top)\tilde{W}(\tilde{e})$ gives the exact Jacobian:
    $$\tilde{J} = \underbrace{I - \beta P\,\mathrm{diag}(q_0)}_{U:\ \text{upper-triangular banded (bw=2)}} + \mathbf{1}\,r^\top, \qquad r_j = \beta p_{0,j} q_0(j)\ \ (j \in \{0,1,2\}).$$
-   By Sherman-Morrison, solving $\tilde{J} z = b$ requires zero $O(S^3)$ factorization: `dist/rust_arm64` solves $U y = b$ and $U h = \mathbf{1}$ **simultaneously** in a single backward substitution pass packing $[y_i, h_i]$ into one 128-bit NEON `v*.2d` register per state, then applies $z = y - \frac{r^\top y}{1 + r^\top h} h$ via `trn1.2d` / `trn2.2d` / `fmls.2d`.
+   By Sherman-Morrison, solving $\tilde{J} z = b$ avoids $O(S^3)$ factorization: `dist/rust_arm64` solves $U y = b$ and $U h = \mathbf{1}$ simultaneously in a single backward pass packing $[y_i, h_i]$ into one 128-bit NEON `v*.2d` register per state, then applies $z = y - \frac{r^\top y}{1 + r^\top h} h$ via `trn1.2d` / `trn2.2d` / `fmls.2d` with a singularity guard on $1 + r^\top h$.
 
 3. **Full NFXP MLE via Analytical Implicit-Function-Theorem Fisher Scoring:**
-   At each outer step, the same $O(S)$ Sherman-Morrison solver evaluates $\partial \tilde{e}/\partial RC$ and $\partial \tilde{e}/\partial \theta_1$ analytically, accumulates the exact score and $2\times 2$ expected Fisher information matrix in NEON `2D`, and converges to $|g|_\infty < 10^{-12}$ in `11` outer iterations (`26` total NK solves) with exact asymptotic standard errors.
+   At each outer step, the same $O(S)$ Sherman-Morrison solver evaluates $\partial \tilde{e}/\partial RC$ and $\partial \tilde{e}/\partial \theta_1$ analytically, accumulates the score and $2\times 2$ conditional expected Fisher information matrix in NEON `2D`, and converges to $|\Delta\theta|_\infty < 10^{-13}$ and $|g|_\infty < 10^{-11}$ in **`11` parameter updates (`12` scoring evaluations, `26` total NK solves)**.
 
-4. **Hotz-Miller (1993) 1-Step Finite-Dependence CCP Inversion:**
-   Exploiting 1-period renewal finite dependence, $\Delta EV_{\text{HM}}(x) = -\sum_j (P_{x,j} - P_{0,j})\log \hat{p}_1(j)$ is computed directly in NEON `log_2d` + `P_mul`, followed by a $2\times 2$ Newton-Raphson pseudo-MLE and an exact finite-dependence identity check at the NFXP MLE (`max_err = 1.78e-15`).
+4. **Hotz-Miller (1993) 2-Step Finite-Dependence CCP Estimator:**
+   - **First stage (precomputed in `data/build_dataset.py`, outside the inner HM timer):** quadratic logistic regression $\hat{p}_1(x) = \sigma(-10.462 + 20.838 u - 14.955 u^2)$ with $u = x/90$. Note that the quadratic fit peaks near state `63` and declines thereafter; states `78–89` have zero observations in the sample.
+   - **Second stage (timed):** exploiting 1-period renewal finite dependence, $\Delta EV_{\text{HM}}(x) = -\sum_j (P_{x,j} - P_{0,j})\log \hat{p}_1(j)$ is computed in NEON `_log_2d` + `_pmul_neon`, followed by a $2\times 2$ Newton-Raphson pseudo-MLE. Separately, the exact finite-dependence identity $\max_x |(EV_{\text{MLE}}(x) - EV_{\text{MLE}}(0)) - (P - \mathbf{1}p_{0,\cdot}^\top)(-\log P_{\text{rep,MLE}})|$ is verified at the NFXP MLE (`1.78e-15`; this checks the renewal identity at NFXP CCPs, not an HM fixed-point residual).
 
-5. **500-Point Cold-Start Profile-Likelihood Sweep:**
-   Evaluates a $25 \times 20$ grid spanning $RC \in [7.5, 12.5]$ and $\theta_1 \in [1.5, 4.0]$ with **cold start** ($\tilde{e} = 0$, 12 contractions + NK to $10^{-14}$, totaling exactly `3,994` NK solves across all three implementations) in a single native call.
+5. **500-Point Cold-Start Joint Likelihood Grid Sweep:**
+   Evaluates a $25 \times 20$ **joint likelihood grid** (holding no nuisance parameters profiled out) spanning $RC \in [7.5, 12.5]$ and $\theta_1 \in [1.5, 4.0]$ with **cold start** ($\tilde{e} = 0$, 12 contractions + NK to $10^{-14}$, totaling `3,994` NK solves in ARM64 and Scalar-C, `3,995` in NEON-C, and `3,992` in SciPy Dense) in a single native call.
 
 ---
 
-## 2. Primary-Source Dataset & Structural Estimates
+## 2. Primary-Source Dataset, Transition Disclosure & Structural Estimates
 
-- **Source:** John Rust (1987) Harold Zurcher Madison Metro Bus dataset, Groups 1–4 (`data/zurcher_groups1234.csv`, mirrored from Aguirregabiria & Mira 2010 / Rust's NFXP archive at `https://raw.githubusercontent.com/amrods/zurcher/master/data1234.csv`).
-- **Sample:** `104` buses (`870`: 15, `50`: 4, `203`: 48, `530875`: 37), `8,260` raw monthly rows $\rightarrow$ **`8,156` monthly transitions**, `60` engine replacements, `90` mileage bins (`5,000` miles/bin, max observed `388,254` miles).
-- **Checksums & full citations:** Verified in [data/manifest.json](data/manifest.json) (`zurcher_groups1234.csv` SHA-256 `650d672f38ca3d0fc5416dce1551075ed243fe7f05ed070d505a190810cac63d`).
+- **Source & Provenance:** Groups 1–4 extract (`data1234.csv`, attributed to Aguirregabiria & Mira 2010 and derived from John Rust's 1987 NFXP archive), mirrored from `https://github.com/amrods/zurcher` (`retrieved_date: 2026-12-23`, matching upstream `data1234.csv` byte-for-byte). Pinned SHA-256 checksums are verified non-circularly in [data/manifest.json](data/manifest.json) (`zurcher_groups1234.csv` SHA-256 `650d672f38ca3d0fc5416dce1551075ed243fe7f05ed070d505a190810cac63d`; LF/binary line endings enforced by `.gitattributes`).
+- **Sample & Transition Censoring Disclosure:** `104` buses (`870`: 15, `50`: 4, `203`: 48, `530875`: 37), `8,260` raw monthly rows $\rightarrow$ **`8,156` monthly transitions**, `60` engine replacements, `90` mileage bins (`5,000` miles/bin, max observed `388,254` miles). Exact bin-increment counts are **`2,875` (`dx=0`), `5,184` (`dx=1`), `95` (`dx=2`), and `2` (`dx > 2`)**: bus `78` (`Apr-82 → May-82`, `dx=24` bins) and bus `101` (`Nov-84 → Dec-84`, `dx=4` bins). Following the standard 3-state transition discretization, those two `dx > 2` transitions are pooled into the `2+` category (`95 + 2 = 97`, $p_{2+} = 97/8156$); the 3-diagonal transition matrix assigns zero probability to `dx > 2`.
 
-| Estimator | $RC$ | $\mathrm{SE}(RC)$ | $\theta_1$ | $\mathrm{SE}(\theta_1)$ | Log-Likelihood | Fixed-Point Residual |
+### Structural Parameter Estimates & Standard Error Disclosure
+
+The native binaries compute **conditional expected Fisher information standard errors** (inverting the expected information matrix conditional on the first-stage empirical transition probabilities $p_0, p_1, p_{2+}$, without accounting for first-stage transition estimation variance). For full econometric transparency, the table below reports **Observed Hessian** and **BHHH (outer-product-of-gradient)** SEs alongside **Rust (1987) Table IX** (Groups 1–4, $\beta = 0.9999$, which used BHHH SEs on Rust's original raw archive; the ~2% parameter difference between `9.9892 / 2.6723` and Rust's `9.7558 / 2.6275` reflects the well-known extract/discretization difference between Aguirregabiria & Mira's `data1234.csv` and Rust's raw binary files):
+
+| Estimator / Reference | $RC$ | $\theta_1$ | Cond. Expected Fisher SE ($RC$ / $\theta_1$) | Observed Hessian SE ($RC$ / $\theta_1$) | BHHH (OPG) SE ($RC$ / $\theta_1$) | Log-Likelihood |
 |---|---:|---:|---:|---:|---:|---:|
-| **NFXP MLE (Rust 1987, $\beta=0.9999$)** | `9.989225187833` | `0.920985` | `2.672324400894` | `0.463259` | `-298.961330001453` | `4.55e-13` |
-| **Hotz-Miller (1993) 2-Step CCP** | `10.480165917698` | — | `3.362880828116` | — | `-298.492794303465` | `1.78e-15` (FD identity at MLE) |
+| **NFXP MLE (`data1234.csv`, $\beta=0.9999$)** | `9.989225` | `2.672324` | `0.921` / `0.463` | `0.942` / `0.478` | `1.239` / `0.607` | `-298.961330` |
+| **Rust (1987) Table IX (Groups 1–4, $\beta=0.9999$)** | `9.7558` | `2.6275` | — | — | `1.227` / `0.618` | — |
+| **Hotz-Miller (1993) 2-Step CCP** (quad. logit 1st stage) | `10.480166` | `3.362881` | — *(not computed)* | — | — | `-298.492794` *(pseudo-LL)* |
+
+*Why Hotz-Miller pseudo-LL (`-298.49`) exceeds NFXP LL (`-298.96`):* The 2-step CCP pseudo-likelihood plugs in unconstrained 3-parameter quadratic-logit first-stage CCPs rather than enforcing the Bellman fixed-point constraint across all 90 states. The extra first-stage flexibility improves in-sample pseudo-fit over the 2-parameter structural Bellman model, so the two log-likelihoods are not nested on the same parameter space.
 
 ---
 
-## 3. Benchmarks & Parity Class A Verification (Apple Silicon M4)
+## 3. Benchmarks & Parity Class A Verification (Apple M5)
 
-Timings are medians across `25` timed trials (`5` warmup) for native binaries using hardware monotonic `cntvct_el0` / `cntfrq_el0` (compute-only) plus process wall-clock, and `5` timed trials for the independent dense Python/SciPy oracle (`baselines/python/rust_oracle.py`, `scipy.optimize.minimize` + `scipy.optimize.root` + dense $90\times 90$ `np.linalg.solve`). All numbers match [data/benchmark_results.json](data/benchmark_results.json) and `assets/rust_benchmark.png`.
+Timings are medians on **Apple M5** across `25` timed trials (`5` warmup) for all three native binaries (`CNTVCT_EL0` / `CNTFRQ_EL0` for compute-only; `time.perf_counter()` for process wall-clock) and `5` timed trials (both compute-only and `5` separate end-to-end subprocess trials) for the independent dense Python/SciPy oracle (`baselines/python/rust_oracle.py`). All figures match [data/benchmark_results.json](data/benchmark_results.json) and `assets/rust_benchmark.png`.
 
-| Workload | Raw ARM64 NEON (`dist/rust_arm64`) | Matched `clang -O3 -mcpu=native` (`rust_c`) | Independent Python SciPy Dense | Speedup vs `clang -O3` | Speedup vs SciPy Dense |
-|---|---:|---:|---:|---:|---:|
-| **NFXP Full MLE** (11 outer, 26 NK) | **0.0659 ms** (`65.9 µs`) | 0.0800 ms (`80.0 µs`) | 18.94 ms | **1.21×** | **287.6×** |
-| **Hotz-Miller CCP** (1-step FD + NR) | **0.0040 ms** (`4.0 µs`) | 0.0049 ms (`4.9 µs`) | 1.84 ms | **1.23×** | **463.9×** |
-| **500-Pt Profile Sweep** (3,994 NK solves) | **5.83 ms** (`85,770 solves/s`) | 7.13 ms (`70,088 solves/s`) | 241.56 ms (`2,070 solves/s`) | **1.22×** | **41.4×** |
-| **End-to-End Wall-Clock** (all 3 stages + I/O) | **7.95 ms** | 9.19 ms | 638.73 ms | **1.16×** | **80.3×** |
+> **Workload caveat on SciPy NFXP MLE:** All three native binaries run identical analytical Fisher scoring (`11` updates / `12` evals, `26` NK solves). The independent SciPy oracle uses `scipy.optimize.minimize(..., method="BFGS")` followed by a `scipy.optimize.root(..., method="hybr")` polish, executing **`623` dense NK solves** — so the MLE speedup vs SciPy reflects both algorithmic work (`623` vs `26` solves) and compiled vs interpreted execution. The **500-point joint likelihood grid** (`~3,994` vs `3,992` solves) is the apples-to-apples solver throughput benchmark.
 
-### Numerical Parity Summary — **Parity Class A**
+| Workload | Raw ARM64 NEON (`dist/rust_arm64`) | NEON-Intrinsics C (`rust_c_simd`) | Scalar-libm C (`rust_c`) | Independent Python SciPy Dense | vs NEON-C | vs Scalar-C | vs SciPy Dense |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **NFXP Full MLE** *(native: 26 NK; SciPy: 623 NK)* | **0.0535 ms** (`53.5 µs`) | 0.0537 ms (`53.7 µs`) | 0.0841 ms (`84.1 µs`) | 59.86 ms | **1.00×** | **1.57×** | **1,119×** |
+| **Hotz-Miller 2-Step CCP** *(2nd stage only)* | **0.0038 ms** (`3.75 µs`) | 0.0040 ms (`3.96 µs`) | 0.0042 ms (`4.23 µs`) | 1.92 ms | **1.06×** | **1.13×** | **513×** |
+| **500-Pt Joint LL Grid** *(cold start, ~3,994 NK)* | **4.63 ms** (`107,929 grid-pts/s`) | 4.66 ms (`107,410 grid-pts/s`) | 7.36 ms (`67,925 grid-pts/s`) | 287.26 ms (`1,741 grid-pts/s`) | **1.00×** | **1.59×** | **62.0×** |
+| **End-to-End Wall-Clock** *(all 3 stages + I/O)* | **6.73 ms** | 6.86 ms | 9.68 ms | 460.16 ms *(5 trials)* | **1.02×** | **1.44×** | **68.4×** |
 
-| Quantity | ARM64 NEON vs Independent SciPy Dense (Max Abs / Max Rel) | ARM64 NEON vs Matched `clang -O3` C (Max Abs / Max Rel) |
-|---|---|---|
-| `mle_rc` | `1.78e-14` / `1.78e-15` | `1.78e-15` / `1.78e-16` |
-| `mle_th1` | `1.33e-14` / `4.99e-15` | `3.55e-15` / `1.33e-15` |
-| `mle_ll` | `2.27e-13` / `7.61e-16` | `2.27e-13` / `7.61e-16` |
-| `EV[90]` (uncentered fixed point) | `7.96e-12` / `5.58e-15` | `2.27e-12` / `1.60e-15` |
-| `P_rep[90]` ($P(\text{replace}\mid x)$) | `4.58e-16` / `1.80e-14` | `3.61e-16` / `7.15e-15` |
-| `hm_rc` / `hm_ll` | `1.78e-15` / `0.00e+00` | `1.78e-15` / `0.00e+00` |
-| `sweep_ll[500]` (all 500 grid points) | `3.41e-12` / `1.06e-14` | `3.58e-12` / `1.11e-14` |
-| `sweep_ev0[500]` (all 500 grid points) | `1.96e-11` / `1.59e-14` | `1.89e-11` / `1.54e-14` |
-| `sweep_nk_total` | `3994 == 3994` (exact) | `3994 == 3994` (exact) |
+### Numerical Parity Summary — **Parity Class A** *(dynamically classified)*
+
+| Quantity | ARM64 NEON vs SciPy Dense (Max Abs / Max Rel) | ARM64 NEON vs NEON-C (Max Abs / Max Rel) | ARM64 NEON vs Scalar-C (Max Abs / Max Rel) |
+|---|---|---|---|
+| `mle_rc` | `1.95e-14` / `1.96e-15` | `1.24e-14` / `1.24e-15` | `1.78e-15` / `1.78e-16` |
+| `mle_th1` | `1.15e-14` / `4.32e-15` | `6.66e-15` / `2.49e-15` | `3.55e-15` / `1.33e-15` |
+| `mle_se_rc` / `mle_se_th1` | `2.78e-15` / `1.61e-15` | `6.11e-15` / `3.28e-15` | `2.78e-15` / `8.33e-16` |
+| `mle_ll` | `1.14e-13` / `3.80e-16` | `0.00e+00` / `0.00e+00` | `2.27e-13` / `7.61e-16` |
+| `EV[90]` (uncentered fixed point) | `7.28e-12` / `5.10e-15` | `2.27e-13` / `1.59e-16` | `2.27e-12` / `1.60e-15` |
+| `P_rep[90]` ($P(\text{replace}\mid x)$) | `2.91e-16` / `1.97e-14` | `6.11e-16` / `1.43e-14` | `3.61e-16` / `7.15e-15` |
+| `hm_rc` / `hm_ll` | `1.78e-15` / `0.00e+00` | `1.78e-15` / `5.68e-14` | `1.78e-15` / `0.00e+00` |
+| `sweep_ll[500]` (all 500 grid points) | `3.58e-12` / `1.13e-14` | `2.44e-12` / `8.00e-15` | `3.58e-12` / `1.11e-14` |
+| `sweep_ev0[500]` (all 500 grid points) | `2.46e-11` / `1.58e-14` | `1.93e-11` / `1.58e-14` | `1.89e-11` / `1.54e-14` |
+| `sweep_nk_total` *(at $10^{-14}$ floor)* | `3,994` vs `3,992` | `3,994` vs `3,995` | `3,994` vs `3,994` |
 
 ---
 
 ## 4. Verified Raw Machine-Code Disassembly (`otool -tvj dist/rust_arm64`)
 
-Binary profile: `16,631` bytes total, `1,744` AArch64 instructions, **`591` 128-bit NEON SIMD opcodes** (`151` `fmla.2d`/`fmls.2d` fused multiply-adds), `nm -u` empty, valid `codesign -vvv`.
+Binary profile: `16,631` bytes total, `2,084` AArch64 instructions, **`591` 128-bit NEON SIMD opcodes** (`151` `fmla.2d`/`fmls.2d` fused multiply-adds), `nm -u` empty, valid `codesign -vvv`, and **zero** register-31 (`sp`/`xzr`) encoding defects across the entire disassembly (`tests/test_binary_hygiene.py`).
 
 | Section | Virtual Address | Hex Word | AArch64 / NEON Instruction | Role |
 |---|---:|---:|---|---|
-| Entry (`_start`) | `0x100001000` | `a9bf7bfd` | `stp x29, x30, [sp, #-0x10]!` | Direct `LC_MAIN` entry (zero `mov x*, sp`) |
+| Entry (`_start`) | `0x100001000` | `a9bf7bfd` | `stp x29, x30, [sp, #-0x10]!` | Direct `LC_MAIN` entry (full-binary reg-31 verified) |
 | Entry (`_start`) | `0x100001018` | `d2800090` | `mov x16, #0x4` | XNU `SYS_write` syscall number |
 | Entry (`_start`) | `0x10000101c` | `d4001001` | `svc #0x80` | Direct XNU kernel trap (zero `libc`) |
-| Timer | `0x100001144` | `d5033fdf` | `isb` | Pipeline barrier before timer read |
-| Timer | `0x100001148` | `d53be05c` | `mrs x28, CNTVCT_EL0` | Hardware monotonic cycle counter |
-| Bellman 4-Wide NEON | `0x100001fac` | `6e69e55a` | `fcmge.2d v26, v10, v9` | Branchless `v0 >= v1` choice-prob mask |
-| Bellman 4-Wide NEON | `0x100001fb4` | `4e69f54e` | `fmax.2d v14, v10, v9` | Log-sum-exp stabilizer $m = \max(v_0, v_1)$ |
-| Bellman 4-Wide NEON | `0x100001fec` | `4e618842` | `frintn.2d v2, v2` | Vectorized Cody-Waite `exp_2d` range reduction |
-| Bellman 4-Wide NEON | `0x100001ff4` | `4ef2cc40` | `fmls.2d v0, v2, v18` | Interleaved 128-bit NEON FMA chain |
-| Sherman-Morrison NK | `0x100002530` | `acc104e0` | `ldp q0, q1, [x7], #0x20` | Load interleaved `[y_i, h_i]`, `[y_{i+1}, h_{i+1}]` |
-| Sherman-Morrison NK | `0x100002534` | `4ec12802` | `trn1.2d v2, v0, v1` | De-interleave `[y_i, y_{i+1}]` |
-| Sherman-Morrison NK | `0x100002538` | `4ec16803` | `trn2.2d v3, v0, v1` | De-interleave `[h_i, h_{i+1}]` |
-| Sherman-Morrison NK | `0x10000253c` | `4ee3ccc2` | `fmls.2d v2, v6, v3` | Exact rank-1 update $z = y - \alpha h$ |
+| Timer | `0x1000013c8` | `d5033fdf` | `isb` | Pipeline barrier before timer read |
+| Timer | `0x1000013cc` | `d53be05c` | `mrs x28, CNTVCT_EL0` | Fixed-frequency monotonic timer (`24 MHz`, ~41.7 ns/tick) |
+| Bellman 4-Wide NEON | `0x1000023e0` | `6e69e55a` | `fcmge.2d v26, v10, v9` | Branchless `v0 >= v1` choice-prob mask |
+| Bellman 4-Wide NEON | `0x1000023e8` | `4e69f54e` | `fmax.2d v14, v10, v9` | Log-sum-exp stabilizer $m = \max(v_0, v_1)$ |
+| Bellman 4-Wide NEON | `0x100002420` | `4e618842` | `frintn.2d v2, v2` | Vectorized Cody-Waite `exp_2d` range reduction |
+| Bellman 4-Wide NEON | `0x100002428` | `4ef2cc40` | `fmls.2d v0, v2, v18` | Interleaved 128-bit NEON FMA chain |
+| Sherman-Morrison NK | `0x1000029b8` | `acc104e0` | `ldp q0, q1, [x7], #0x20` | Load interleaved `[y_i, h_i]`, `[y_{i+1}, h_{i+1}]` |
+| Sherman-Morrison NK | `0x1000029bc` | `4ec12802` | `trn1.2d v2, v0, v1` | De-interleave `[y_i, y_{i+1}]` |
+| Sherman-Morrison NK | `0x1000029c0` | `4ec16803` | `trn2.2d v3, v0, v1` | De-interleave `[h_i, h_{i+1}]` |
+| Sherman-Morrison NK | `0x1000029c4` | `4ee3ccc2` | `fmls.2d v2, v6, v3` | Exact rank-1 update $z = y - \alpha h$ |
 
 ---
 
 ## 5. Exact Reproduction
 
 ```bash
-# 1. Build dataset binary & verify SHA-256 manifest
-python3 data/build_dataset.py
+# 1. Verify pinned CSV & binary SHA-256 checksums and byte-identical rebuild (non-circular)
+python3 data/build_dataset.py --check
 
-# 2. Emit raw signed ARM64 NEON binary (zero compiler/libc/libm)
-python3 silicon/build_rust.py
+# 2. Verify committed ARM64 binary reproducibility (zero compiler/libc/libm)
+python3 silicon/build_rust.py --out /tmp/rust_arm64_check && cmp -s dist/rust_arm64 /tmp/rust_arm64_check
 codesign -vvv dist/rust_arm64 && nm -u dist/rust_arm64
 
-# 3. Compile matched clang -O3 -mcpu=native C baseline
+# 3. Compile both matched clang -O3 -mcpu=native C baselines (scalar-libm & NEON-intrinsics)
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/rust_c.c -lm -o baselines/c/rust_c
+clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/rust_c_simd.c -lm -o baselines/c/rust_c_simd
 
-# 4. Run full 6-gate local verification suite (hygiene, codesign, NEON, Parity Class A, ruff, cost guard)
+# 4. Run full 6-gate local verification suite (pinned manifest, repro, hygiene, parity+fuzz, ruff, cost guard)
 ./scripts/verify.sh
 
-# 5. Re-run multi-trial benchmarks and regenerate assets/rust_benchmark.png
+# 5. Re-run 4-way multi-trial benchmarks and regenerate data/benchmark_results.json & assets/rust_benchmark.png
 uv run --with numpy --with scipy --with matplotlib python scripts/benchmark.py
 ```
 
@@ -125,9 +141,10 @@ uv run --with numpy --with scipy --with matplotlib python scripts/benchmark.py
 ## 6. Scope, Limitations & Where We Lose
 
 - **Platform & ABI lock-in:** `dist/rust_arm64` emits raw macOS ARM64 Mach-O binaries with Apple XNU syscall numbers (`svc #0x80`). It does not run on x86_64 or Linux without a separate ELF/Linux-syscall emitter.
-- **Model specialization:** The $O(S)$ Banded Sherman-Morrison Newton-Kantorovich solver exploits the 3-diagonal upper-banded transition structure ($dx \in \{0,1,2\}$) and single-state renewal reset ($x \to 0$) of Rust (1987) with linear maintenance cost $c(x) = 0.001\,\theta_1 x$ and even state count $S \le 96$. Arbitrary dense transition matrices, multi-dimensional unobserved heterogeneity (Kasahara & Shimotsu / Arcidiacono & Miller EM), or dynamic games require general $O(S^3)$ LU/GMRES solvers.
-- **Where a C/Rust compiler catches up or wins:** Our 1.21–1.23× lead over `clang -O3 -mcpu=native` comes primarily from inlined 4-wide (2× 128-bit NEON `2D`) vectorized `exp_2d`/`log_2d` where macOS `clang` emits scalar `libm` `_exp`/`_log` calls. Against a hand-vectorized C/C++ implementation using Apple Accelerate `vvexp`/`vvlog` or SLEEF SIMD intrinsics, or on large multi-core sweeps where OpenMP/pthreads parallelize across all Apple Silicon performance cores, a compiled SIMD+multithreaded baseline would match or surpass this single-threaded kernel.
-- **Timer frequency scaling:** Under macOS 15+ on Apple Silicon, XNU exposes `CNTFRQ_EL0 = 24 MHz` to binaries with `LC_BUILD_VERSION` macOS 14.0 (`dist/rust_arm64`) and `1,000 MHz` to native SDK binaries (`rust_c`), scaling `CNTVCT_EL0` proportionally so `ticks / cntfrq_el0` measures identical wall seconds (verified against external `time.perf_counter()`).
+- **Model specialization & input bounds:** The $O(S)$ Banded Sherman-Morrison Newton-Kantorovich solver exploits the 3-diagonal upper-banded transition structure ($dx \in \{0,1,2+\}$) and single-state renewal reset ($x \to 0$) of Rust (1987) with linear maintenance cost $c(x) = 0.001\,\theta_1 x$. Binaries enforce even $S \in [4, 96]$, $K \le 1{,}000{,}000$, full payload length, finite/in-range header parameters, positive `p1_rf`, determinant/singularity guards, ordered NaN-safe convergence checks (`b.mi`/`b.pl`), and non-convergence exits (`exit 6–9`). Arbitrary dense transition matrices, multi-dimensional unobserved heterogeneity (Kasahara & Shimotsu / Arcidiacono & Miller EM), or dynamic games require general $O(S^3)$ LU/GMRES solvers.
+- **Where a C/Rust compiler ties or wins:** Our **1.57–1.59×** lead over scalar-`libm` `clang -O3 -mcpu=native` (`rust_c`) disappears once `clang` is given the same hand-vectorized `<arm_neon.h>` SIMD `exp`/`log` and interleaved Sherman-Morrison (`rust_c_simd`, **1.00×** parity: `4.63 ms` vs `4.66 ms`). Against a multi-threaded SIMD C/Rust implementation using OpenMP/pthreads across all Apple Silicon performance cores on large parameter sweeps, a compiled parallel baseline would easily outperform this single-threaded kernel.
+- **Timer quantization (`CNTVCT_EL0`):** `CNTVCT_EL0` is a fixed-frequency monotonic counter, **not** a CPU cycle counter. Under macOS 15+ on Apple Silicon, XNU exposes `CNTFRQ_EL0 = 24 MHz` (`~41.7 ns/tick`) to binaries targeting macOS 14.0 (`dist/rust_arm64`) and `1,000 MHz` to native SDK binaries (`rust_c`, `rust_c_simd`), scaling `CNTVCT_EL0` proportionally so `ticks / cntfrq_el0` measures identical wall seconds. At `24 MHz`, the `3.75 µs` Hotz-Miller 2nd-stage timing spans only `~90` timer ticks (`~1%` quantization per run).
+- **Single-machine timing & econometric scope:** All timings were measured on a single **Apple M5** laptop; ratios can shift modestly across Apple Silicon generations (M1–M5). Reported binary SEs are conditional expected Fisher information SEs (Observed Hessian and BHHH SEs are reported separately in Section 2); Hotz-Miller 2-step SEs and first-stage estimation cost are not included in the inner HM kernel; and two observed transitions (`dx = 4, 24`) are pooled into the `2+` transition bin.
 
 ---
 

@@ -3,5 +3,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 baselines/c/rust_c
+baselines/c/rust_c_simd
 *.out.bin
 .DS_Store

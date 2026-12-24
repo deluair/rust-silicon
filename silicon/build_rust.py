@@ -3,18 +3,20 @@
 Emits a standalone signed macOS ARM64 Mach-O executable (`dist/rust_arm64`, <= 65,536 bytes)
 with ZERO compiler, ZERO assembler, ZERO linker, ZERO libc, and ZERO libm:
   - Direct XNU syscalls (`svc #0x80`): open, lseek, mmap, write, close, exit
-  - Pure 128-bit NEON FP64 SIMD (`v*.2d`) `exp_2d` and `log_2d` (< 5e-16 rel err)
+  - Pure 128-bit NEON FP64 SIMD (`v*.2d`) `exp_2d` (valid `(-708, 708]`, `< 5e-16` rel err)
+    and `log_2d` (valid positive normal FP64 `[2^-1022, 1e307]`, `< 5e-16` rel err)
   - Vectorized Centered Bellman Contraction `T(e)` (Rust 1987 / Iskhakov et al. 2016)
   - O(S) Banded Sherman-Morrison Newton-Kantorovich linear solver solving U[y, h] = [F, 1]
     simultaneously in 128-bit NEON 2D lanes
-  - Full NFXP MLE via Analytical Implicit-Function-Theorem Fisher Scoring (+ exact SEs)
-  - Hotz-Miller (1993) 1-step finite-dependence CCP inversion + 2x2 Newton-Raphson pseudo-MLE
-  - 500-point cold-start profile-likelihood parameter sweep in a single native call
+  - Full NFXP MLE via Analytical Implicit-Function-Theorem Fisher Scoring (+ conditional expected Fisher SEs)
+  - Hotz-Miller (1993) 2-step finite-dependence CCP inversion (2nd stage) + 2x2 Newton-Raphson pseudo-MLE
+  - 500-point cold-start joint likelihood grid sweep in a single native call
   - Hardware monotonic compute-only timing (`cntvct_el0` / `cntfrq_el0`) + 17-digit FP64 output
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import pathlib
 import sys
@@ -57,28 +59,36 @@ IN_MAX_NK = 0x68
 IN_MAX_OUTER = 0x70
 IN_DATA_OFF = 0x80
 
-# Output binary header offsets (relative to x19 = ws_base)
-OUT_MAGIC = 0x00
-OUT_S = 0x08
-OUT_K = 0x10
-OUT_MLE_OUTER = 0x18
-OUT_MLE_NK = 0x20
-OUT_SWEEP_NK = 0x28
-OUT_TICKS_MLE = 0x30
-OUT_TICKS_HM = 0x38
-OUT_TICKS_SWEEP = 0x40
-OUT_CNTFRQ = 0x48
-OUT_MLE_RC = 0x50
-OUT_MLE_TH1 = 0x58
-OUT_MLE_SE_RC = 0x60
-OUT_MLE_SE_TH1 = 0x68
-OUT_MLE_LL = 0x70
-OUT_HM_RC = 0x78
-OUT_HM_TH1 = 0x80
-OUT_HM_LL = 0x88
-OUT_BELLMAN_RES = 0x90
-OUT_HM_FD_ERR = 0x98
-OUT_ARRAYS_OFF = 0xA0
+# Input bounds
+MIN_S = 4
+MAX_S = 96
+MAX_K = 1_000_000
+
+# Output binary header offsets (relative to x19 = ws_base; placed after scratchpad so
+# output arrays grow dynamically without colliding with pointer cache or scratchpads)
+OUT_BASE = 0x6000
+OUT_MAGIC = OUT_BASE + 0x00
+OUT_S = OUT_BASE + 0x08
+OUT_K = OUT_BASE + 0x10
+OUT_MLE_OUTER = OUT_BASE + 0x18
+OUT_MLE_NK = OUT_BASE + 0x20
+OUT_SWEEP_NK = OUT_BASE + 0x28
+OUT_TICKS_MLE = OUT_BASE + 0x30
+OUT_TICKS_HM = OUT_BASE + 0x38
+OUT_TICKS_SWEEP = OUT_BASE + 0x40
+OUT_CNTFRQ = OUT_BASE + 0x48
+OUT_MLE_RC = OUT_BASE + 0x50
+OUT_MLE_TH1 = OUT_BASE + 0x58
+OUT_MLE_SE_RC = OUT_BASE + 0x60
+OUT_MLE_SE_TH1 = OUT_BASE + 0x68
+OUT_MLE_LL = OUT_BASE + 0x70
+OUT_HM_RC = OUT_BASE + 0x78
+OUT_HM_TH1 = OUT_BASE + 0x80
+OUT_HM_LL = OUT_BASE + 0x88
+OUT_BELLMAN_RES = OUT_BASE + 0x90
+OUT_HM_FD_ERR = OUT_BASE + 0x98
+OUT_HEADER_BYTES = 0xA0
+OUT_ARRAYS_OFF = OUT_BASE + OUT_HEADER_BYTES
 
 # Workspace pointer cache (relative to x19 = ws_base, fits directly in ldr/str imm)
 PTR_IN_N0 = 0x2E00
@@ -108,7 +118,17 @@ WS_DERC = 0x5000
 WS_DETH = 0x5300
 WS_TMP = 0x5600
 WS_TMP2 = 0x5900
-WS_TOTAL_MMAP = 0x10000  # 64 KiB
+
+
+def emit_check_f64_finite(asm: Arm64Asm, d_reg: int, tmp_x: int, exit_code: int) -> None:
+    """Exit with `exit_code` if d_reg is NaN or +/-Inf (IEEE-754 exponent == 0x7FF)."""
+    ok_lbl = f"_fin_ok_{asm.pc_offset}"
+    asm.fmov_x_d(tmp_x, d_reg)
+    asm.ubfx(tmp_x, tmp_x, 52, 11)
+    asm.cmp_imm(tmp_x, 2047)
+    asm.b_cond("ne", ok_lbl)
+    emit_exit(asm, exit_code)
+    asm.label(ok_lbl)
 
 
 def emit_ws_addr(asm: Arm64Asm, rd: int, offset: int) -> None:
@@ -132,6 +152,7 @@ def emit_rodata_constants(asm: Arm64Asm) -> None:
     asm.add_f64_const("k_neg_one", -1.0)
     asm.add_f64_const("k_tol_grad", 1e-11)
     asm.add_f64_const("k_tol_step", 1e-13)
+    asm.add_f64_const("k_det_eps", 1e-30)
     asm.add_f64_const("k_1000", 1000.0)
     asm.add_f64x2_const("v_zero", 0.0, 0.0)
     asm.add_f64x2_const("v_one", 1.0, 1.0)
@@ -823,10 +844,19 @@ def emit_solve_j_sm_subroutine(asm: Arm64Asm) -> None:
     asm.fmla_2d(5, 6, 1)
     asm.fmla_2d(5, 7, 4)  # v5 = [ry, rh]
 
-    # alpha = ry / (1.0 + rh)
+    # alpha = ry / (1.0 + rh) with singularity/finiteness guard
     asm.dup_2d_elem1(6, 5)  # d6 = rh
     asm.fadd_d(6, 20, 6)  # 1.0 + rh
+    asm.fabs_d(7, 6)
+    emit_check_f64_finite(asm, 7, 9, 8)
+    asm.ldr_d_lit(4, "k_det_eps")
+    asm.fcmp_d(7, 4)
+    sm_ok = "_solve_j_sm_ok"
+    asm.b_cond("gt", sm_ok)
+    emit_exit(asm, 8)
+    asm.label(sm_ok)
     asm.fdiv_d(6, 5, 6)  # alpha = ry / (1.0 + rh)
+    emit_check_f64_finite(asm, 6, 9, 8)
     asm.dup_2d_elem0(6, 6)  # v6 = [alpha, alpha]
 
     # Final vectorized update: z[i..i+1] = y[i..i+1] - alpha * h[i..i+1]
@@ -908,8 +938,8 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
     asm.fmov_d(0, 8)
     asm.movz(0, 1)  # update_e = 1
     asm.bl("_bellman_step")
-    asm.fcmp_d(1, 10)  # max|F| < tol ?
-    asm.b_cond("lt", contr_done)
+    asm.fcmp_d(1, 10)  # ordered max|F| < tol ? (b.mi is FALSE on NaN)
+    asm.b_cond("mi", contr_done)
     asm.subs_imm(24, 24, 1)
     asm.b_cond("ne", contr_loop)
     asm.label(contr_done)
@@ -921,12 +951,12 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
     nk_done = "_inner_nk_done"
     asm.label(nk_loop)
     asm.cmp(26, 27)
-    asm.b_cond("ge", nk_done)
+    asm.b_cond("hs", nk_done)
     asm.fmov_d(0, 8)
     asm.movz(0, 0)  # update_e = 0 (compute F, q0)
     asm.bl("_bellman_step")
-    asm.fcmp_d(1, 10)
-    asm.b_cond("lt", nk_done)
+    asm.fcmp_d(1, 10)  # ordered max|F| < tol ? (b.mi is FALSE on NaN)
+    asm.b_cond("mi", nk_done)
 
     emit_ws_addr(asm, 0, WS_F)
     emit_ws_addr(asm, 1, WS_Z)
@@ -957,6 +987,12 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
     asm.fmov_d(0, 8)
     asm.movz(0, 0)
     asm.bl("_bellman_step")
+    # Enforce Bellman convergence (ordered max|F| < tol; rejects NaN & exhausted max_nk)
+    asm.fcmp_d(1, 10)
+    inner_conv_ok = "_inner_conv_ok"
+    asm.b_cond("mi", inner_conv_ok)
+    emit_exit(asm, 9)
+    asm.label(inner_conv_ok)
     asm.fmov_d(11, 0)  # d11 = pw0
 
     # Compute LL = sum(n0 * (v0 - W) + n1 * (v1 - W)) in 128-bit NEON 2D
@@ -995,6 +1031,8 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d(4, 20, IN_BETA)
     asm.fsub_d(3, 3, 4)
     asm.fdiv_d(1, 11, 3)  # d1 = EV[0]
+    emit_check_f64_finite(asm, 0, 7, 8)
+    emit_check_f64_finite(asm, 1, 7, 8)
     asm.fmov_d(2, 11)  # d2 = pw0
     asm.mov(0, 26)  # x0 = nk_used
 
@@ -1010,11 +1048,58 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
 def emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     """Print D0 in 17-significant-digit scientific format `[-]d.dddddddddddddddd e±dd` (zero libc).
 
+    Guards NaN and +/-Inf so non-finite values print cleanly without looping.
     Preserves x19..x28, v8..v15. Clobbers x0..x16, d0..d3.
     """
     asm.label("_print_f64_17")
     asm.stp_pre(FP, LR, SP, -16)
     asm.sub_imm(SP, SP, 64)
+
+    # Guard NaN and +/-Inf (IEEE-754 exponent bits [62:52] == 0x7FF)
+    asm.fmov_x_d(6, 0)
+    asm.ubfx(7, 6, 52, 11)
+    asm.cmp_imm(7, 2047)
+    finite_lbl = "_pf17_finite"
+    asm.b_cond("ne", finite_lbl)
+    asm.ubfx(8, 6, 0, 52)
+    inf_lbl = "_pf17_inf"
+    asm.cbz(8, inf_lbl)
+    asm.movz(0, 1)
+    asm.adr(1, "_pf17_nan_str")
+    asm.movz(2, 3)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.add_imm(SP, SP, 64)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+    asm.label(inf_lbl)
+    pos_inf_lbl = "_pf17_pos_inf"
+    asm.tbz(6, 63, pos_inf_lbl)
+    asm.movz(0, 1)
+    asm.adr(1, "_pf17_ninf_str")
+    asm.movz(2, 4)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.add_imm(SP, SP, 64)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+    asm.label(pos_inf_lbl)
+    asm.movz(0, 1)
+    asm.adr(1, "_pf17_pinf_str")
+    asm.movz(2, 3)
+    asm.movz(16, SYS_WRITE)
+    asm.svc(0x80)
+    asm.add_imm(SP, SP, 64)
+    asm.ldp_post(FP, LR, SP, 16)
+    asm.ret()
+
+    asm.add_rodata("_pf17_nan_str", b"nan", align=4)
+    asm.add_rodata("_pf17_ninf_str", b"-inf", align=4)
+    asm.add_rodata("_pf17_pinf_str", b"inf", align=4)
+
+    asm.label(finite_lbl)
 
     # Handle sign
     asm.movz(9, 0)  # x9 = is_neg
@@ -1036,14 +1121,13 @@ def emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     asm.movz(7, 45)
     asm.strb_post(7, 14, 1)
     asm.label(z_no_neg)
-    asm.adr(1, "_pf17_zero_str")
-    asm.movz(2, 22)
-    # Write optional '-' first if needed, then literal
-    asm.sub(2, 14, SP)
+    # Write optional '-' first if needed, then literal (move SP via ADD #0, never SUB XZR)
+    asm.add_imm(15, SP, 0)
+    asm.sub(2, 14, 15)
     z_no_dash = "_pf17_z_nodash"
     asm.cbz(2, z_no_dash)
     asm.movz(0, 1)
-    asm.mov(1, SP)
+    asm.add_imm(1, SP, 0)
     asm.movz(16, SYS_WRITE)
     asm.svc(0x80)
     asm.label(z_no_dash)
@@ -1067,7 +1151,7 @@ def emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     asm.label(lp_hi16)
     asm.ldr_d_lit(1, "p_1e16")
     asm.fcmp_d(0, 1)
-    asm.b_cond("lt", done_hi16)
+    asm.b_cond("mi", done_hi16)
     asm.ldr_d_lit(2, "p_1em16")
     asm.fmul_d(0, 0, 2)
     asm.add_imm(10, 10, 16)
@@ -1082,7 +1166,7 @@ def emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
         skip = f"_pf17_s_{tag}"
         asm.ldr_d_lit(1, thresh)
         asm.fcmp_d(0, 1)
-        asm.b_cond("lt", skip)
+        asm.b_cond("mi", skip)
         asm.ldr_d_lit(2, mul_c)
         asm.fmul_d(0, 0, 2)
         asm.add_imm(10, 10, delta)
@@ -1091,7 +1175,7 @@ def emit_print_f64_17_subroutine(asm: Arm64Asm) -> None:
     skip_hi1 = "_pf17_s_hi1"
     asm.ldr_d_lit(1, "p_10")
     asm.fcmp_d(0, 1)
-    asm.b_cond("lt", skip_hi1)
+    asm.b_cond("mi", skip_hi1)
     asm.fdiv_d(0, 0, 1)
     asm.add_imm(10, 10, 1)
     asm.label(skip_hi1)
@@ -1241,6 +1325,7 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.movz(1, 128)
     asm.bl("_open_mmap_ro")
     asm.mov(20, 0)  # x20 = in_ptr
+    asm.mov(25, 1)  # x25 = file_size
 
     # Verify magic == MAGIC_IN
     asm.ldr(2, 20, IN_MAGIC)
@@ -1251,12 +1336,90 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     emit_exit(asm, 6)
     asm.label(magic_ok)
 
-    # Load S (x21) and K (x22); require even S in [4, 96]
+    # Load S (x21) and K (x22); strictly enforce even S in [4, 96], K <= MAX_K, max_outer >= 1
     asm.ldr(21, 20, IN_S)
     asm.ldr(22, 20, IN_K)
 
-    # Allocate 64 KiB RW workspace/output buffer via XNU SYS_mmap -> x19
-    asm.mov_imm64(1, WS_TOTAL_MMAP)
+    asm.cmp_imm(21, MIN_S)
+    s_min_ok = "_s_min_ok"
+    asm.b_cond("hs", s_min_ok)
+    emit_exit(asm, 6)
+    asm.label(s_min_ok)
+
+    asm.cmp_imm(21, MAX_S)
+    s_max_ok = "_s_max_ok"
+    asm.b_cond("ls", s_max_ok)
+    emit_exit(asm, 6)
+    asm.label(s_max_ok)
+
+    s_even_ok = "_s_even_ok"
+    asm.tbz(21, 0, s_even_ok)
+    emit_exit(asm, 6)
+    asm.label(s_even_ok)
+
+    asm.mov_imm64(2, MAX_K)
+    asm.cmp(22, 2)
+    k_max_ok = "_k_max_ok"
+    asm.b_cond("ls", k_max_ok)
+    emit_exit(asm, 6)
+    asm.label(k_max_ok)
+
+    asm.ldr(2, 20, IN_MAX_OUTER)
+    mo_ok = "_mo_ok"
+    asm.cbnz(2, mo_ok)
+    emit_exit(asm, 6)
+    asm.label(mo_ok)
+
+    # Enforce full input file size >= 128 + 8 * (3*S + 2*K) (no overflow: S <= 96, K <= 1e6)
+    asm.add(2, 21, 21, shift_lsl=1)  # x2 = 3*S
+    asm.add(2, 2, 22, shift_lsl=1)  # x2 = 3*S + 2*K
+    asm.lsl_imm(2, 2, 3)  # x2 = 8 * (3*S + 2*K) = payload_bytes
+    asm.add_imm(3, 2, IN_DATA_OFF)  # x3 = 128 + payload_bytes
+    asm.cmp(25, 3)
+    fsize_ok = "_fsize_ok"
+    asm.b_cond("hs", fsize_ok)
+    emit_exit(asm, 7)
+    asm.label(fsize_ok)
+
+    # Validate header floats: beta in [0, 1), tol > 0, p0/p1/p2 >= 0, all finite
+    asm.ldr_d(0, 20, IN_BETA)
+    emit_check_f64_finite(asm, 0, 4, 6)
+    asm.fcmp_d_zero(0)
+    beta_lo_ok = "_beta_lo_ok"
+    asm.b_cond("ge", beta_lo_ok)
+    emit_exit(asm, 6)
+    asm.label(beta_lo_ok)
+    asm.ldr_d_lit(1, "k_one")
+    asm.fcmp_d(0, 1)
+    beta_hi_ok = "_beta_hi_ok"
+    asm.b_cond("mi", beta_hi_ok)
+    emit_exit(asm, 6)
+    asm.label(beta_hi_ok)
+
+    asm.ldr_d(0, 20, IN_TOL)
+    emit_check_f64_finite(asm, 0, 4, 6)
+    asm.fcmp_d_zero(0)
+    tol_ok = "_tol_ok"
+    asm.b_cond("gt", tol_ok)
+    emit_exit(asm, 6)
+    asm.label(tol_ok)
+
+    for off in (IN_COST_SCALE, IN_INIT_RC, IN_INIT_TH1):
+        asm.ldr_d(0, 20, off)
+        emit_check_f64_finite(asm, 0, 4, 6)
+
+    for off, tag in ((IN_P0, "p0"), (IN_P1, "p1"), (IN_P2, "p2")):
+        asm.ldr_d(0, 20, off)
+        emit_check_f64_finite(asm, 0, 4, 6)
+        asm.fcmp_d_zero(0)
+        lbl = f"_{tag}_ok"
+        asm.b_cond("ge", lbl)
+        emit_exit(asm, 6)
+        asm.label(lbl)
+
+    # Dynamically size RW workspace + output buffer: OUT_ARRAYS_OFF + 8*(3*S + 2*K)
+    asm.add_imm(1, 2, OUT_BASE >> 12, shift12=True)
+    asm.add_imm(1, 1, OUT_HEADER_BYTES)
     emit_mmap_anon(asm, 1, 19)
 
     # Compute dynamic input/output array pointers and store in workspace cache
@@ -1276,8 +1439,29 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.add(4, 4, 3)
     asm.str(4, 19, PTR_IN_SWEEP_TH1)
 
-    # Output pointers (inside x19)
-    asm.add_imm(4, 19, OUT_ARRAYS_OFF)
+    # Validate p1_rf[0..S-1] in (0, 1] and finite before Stage 2 log()
+    asm.ldr(4, 19, PTR_IN_P1RF)
+    asm.mov(5, 21)
+    asm.ldr_d_lit(1, "k_one")
+    p1rf_chk_lp = "_p1rf_chk_lp"
+    asm.label(p1rf_chk_lp)
+    asm.ldr_d_post(0, 4, 8)
+    emit_check_f64_finite(asm, 0, 6, 6)
+    asm.fcmp_d_zero(0)
+    p1rf_pos = "_p1rf_pos"
+    asm.b_cond("gt", p1rf_pos)
+    emit_exit(asm, 6)
+    asm.label(p1rf_pos)
+    asm.fcmp_d(0, 1)
+    p1rf_le1 = "_p1rf_le1"
+    asm.b_cond("ls", p1rf_le1)
+    emit_exit(asm, 6)
+    asm.label(p1rf_le1)
+    asm.subs_imm(5, 5, 1)
+    asm.b_cond("ne", p1rf_chk_lp)
+
+    # Output pointers (inside x19 starting at OUT_ARRAYS_OFF = 0x60A0)
+    emit_ws_addr(asm, 4, OUT_ARRAYS_OFF)
     asm.str(4, 19, PTR_OUT_EV)
     asm.add(4, 4, 2)
     asm.str(4, 19, PTR_OUT_PREP)
@@ -1288,7 +1472,8 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.add(4, 4, 3)
     asm.str(4, 19, PTR_OUT_SWEEP_EV0)
     asm.add(4, 4, 3)
-    asm.sub(4, 4, 19)  # total output bytes
+    emit_ws_addr(asm, 5, OUT_BASE)
+    asm.sub(4, 4, 5)  # total output bytes = OUT_HEADER_BYTES + 8*(3*S + 2*K)
     asm.str(4, 19, VAL_OUT_TOTAL_BYTES)
 
     # Initialize output header magic, S, K, cntfrq_el0
@@ -1481,9 +1666,29 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.faddp_d(3, 19)  # d3 = H12
     asm.faddp_d(4, 20)  # d4 = H22
 
-    # 2x2 solve: det = H11*H22 - H12*H12
+    # 2x2 solve: det = H11*H22 - H12*H12 with positive-definiteness & finiteness guard
     asm.fmul_d(5, 2, 4)
     asm.fmsub_d(5, 3, 3, 5)  # d5 = det
+    emit_check_f64_finite(asm, 5, 10, 8)
+    emit_check_f64_finite(asm, 2, 10, 8)
+    emit_check_f64_finite(asm, 4, 10, 8)
+    asm.ldr_d_lit(6, "k_det_eps")
+    asm.fcmp_d(5, 6)
+    mle_det_ok = "_mle_det_ok"
+    asm.b_cond("gt", mle_det_ok)
+    emit_exit(asm, 8)
+    asm.label(mle_det_ok)
+    asm.fcmp_d_zero(2)
+    mle_h11_ok = "_mle_h11_ok"
+    asm.b_cond("gt", mle_h11_ok)
+    emit_exit(asm, 8)
+    asm.label(mle_h11_ok)
+    asm.fcmp_d_zero(4)
+    mle_h22_ok = "_mle_h22_ok"
+    asm.b_cond("gt", mle_h22_ok)
+    emit_exit(asm, 8)
+    asm.label(mle_h22_ok)
+
     # dRC = (H22*g1 - H12*g2) / det
     asm.fmul_d(6, 4, 0)
     asm.fmsub_d(6, 3, 1, 6)
@@ -1492,14 +1697,16 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.fmul_d(7, 2, 1)
     asm.fmsub_d(7, 3, 0, 7)
     asm.fdiv_d(7, 7, 5)  # d7 = dth
+    emit_check_f64_finite(asm, 6, 10, 8)
+    emit_check_f64_finite(asm, 7, 10, 8)
 
-    # Save SEs: d12 = sqrt(H22/det), d13 = sqrt(H11/det)
+    # Save conditional expected Fisher SEs: d12 = sqrt(H22/det), d13 = sqrt(H11/det)
     asm.fdiv_d(12, 4, 5)
     asm.fsqrt_d(12, 12)
     asm.fdiv_d(13, 2, 5)
     asm.fsqrt_d(13, 13)
 
-    # Convergence check: max(|dRC|, |dth|) < 1e-12 AND max(|g1|, |g2|) < 1e-11
+    # Convergence check: max(|dRC|, |dth|) < 1e-13 AND max(|g1|, |g2|) < 1e-11
     asm.fabs_d(14, 6)
     asm.fabs_d(15, 7)
     asm.fmax_d(14, 14, 15)  # max_step
@@ -1509,15 +1716,18 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.ldr_d_lit(0, "k_tol_step")
     asm.fcmp_d(14, 0)
     not_conv = "_mle_not_conv"
-    asm.b_cond("ge", not_conv)
+    asm.b_cond("pl", not_conv)  # >= tol_step OR NaN
     asm.ldr_d_lit(0, "k_tol_grad")
     asm.fcmp_d(15, 0)
-    asm.b_cond("lt", mle_done)
+    asm.b_cond("mi", mle_done)  # ordered < tol_grad (FALSE on NaN)
 
     asm.label(not_conv)
     asm.add_imm(24, 24, 1)
     asm.cmp(24, 26)
-    asm.b_cond("ge", mle_done)
+    mle_has_more = "_mle_has_more"
+    asm.b_cond("lo", mle_has_more)
+    emit_exit(asm, 9)  # MLE non-convergence
+    asm.label(mle_has_more)
     asm.fadd_d(8, 8, 6)  # RC += dRC
     asm.fadd_d(9, 9, 7)  # th1 += dth
     asm.b(mle_loop)
@@ -1735,21 +1945,31 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.subs_imm(13, 13, 1)
     asm.b_cond("ne", hm_s_lp)
 
-    # 2x2 Newton update
+    # 2x2 Newton update with determinant/finiteness & convergence guards
     asm.faddp_d(10, 10)  # d10 = hm_ll
     asm.faddp_d(0, 11)  # g1
     asm.faddp_d(1, 12)  # g2
     asm.faddp_d(2, 13)  # H11
     asm.faddp_d(3, 14)  # H12
     asm.faddp_d(4, 15)  # H22
+    emit_check_f64_finite(asm, 10, 11, 8)
     asm.fmul_d(5, 2, 4)
     asm.fmsub_d(5, 3, 3, 5)  # det
+    emit_check_f64_finite(asm, 5, 11, 8)
+    asm.ldr_d_lit(6, "k_det_eps")
+    asm.fcmp_d(5, 6)
+    hm_det_ok = "_hm_det_ok"
+    asm.b_cond("gt", hm_det_ok)
+    emit_exit(asm, 8)
+    asm.label(hm_det_ok)
     asm.fmul_d(6, 4, 0)
     asm.fmsub_d(6, 3, 1, 6)
     asm.fdiv_d(6, 6, 5)  # dRC
     asm.fmul_d(7, 2, 1)
     asm.fmsub_d(7, 3, 0, 7)
     asm.fdiv_d(7, 7, 5)  # dth
+    emit_check_f64_finite(asm, 6, 11, 8)
+    emit_check_f64_finite(asm, 7, 11, 8)
 
     asm.fadd_d(8, 8, 6)
     asm.fadd_d(9, 9, 7)
@@ -1757,15 +1977,31 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.fabs_d(7, 7)
     asm.fmax_d(6, 6, 7)
     asm.ldr_d_lit(0, "k_tol_step")
-    asm.fcmp_d(6, 0)
-    asm.b_cond("lt", hm_nr_done)
+    asm.fcmp_d(6, 0)  # ordered max_step < 1e-13 (FALSE on NaN)
+    asm.b_cond("mi", hm_nr_done)
     asm.subs_imm(24, 24, 1)
     asm.b_cond("ne", hm_nr_lp)
+    emit_exit(asm, 9)  # HM non-convergence
 
     asm.label(hm_nr_done)
     asm.str_d(8, 19, OUT_HM_RC)
     asm.str_d(9, 19, OUT_HM_TH1)
     asm.str_d(10, 19, OUT_HM_LL)
+
+    # Guard out_prep[0..S-1] > 0 and finite before finite-dependence log() check
+    asm.ldr(24, 19, PTR_OUT_PREP)
+    asm.mov(25, 21)
+    prep_chk_lp = "_prep_chk_lp"
+    asm.label(prep_chk_lp)
+    asm.ldr_d_post(0, 24, 8)
+    emit_check_f64_finite(asm, 0, 6, 8)
+    asm.fcmp_d_zero(0)
+    prep_pos = "_prep_pos"
+    asm.b_cond("gt", prep_pos)
+    emit_exit(asm, 8)
+    asm.label(prep_pos)
+    asm.subs_imm(25, 25, 1)
+    asm.b_cond("ne", prep_chk_lp)
 
     # 3) Exact Hotz-Miller finite-dependence identity check at MLE CCPs:
     #    max|(EV_mle - EV_mle[0]) - (P @ (-log(P_rep_mle)) - ...[0])|
@@ -1810,7 +2046,7 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.str(0, 19, OUT_TICKS_HM)
 
     # ============================================================
-    # STAGE 3: 500-POINT COLD-START PROFILE-LIKELIHOOD SWEEP
+    # STAGE 3: 500-POINT COLD-START JOINT LIKELIHOOD GRID SWEEP
     # ============================================================
     asm.isb()
     asm.mrs_cntvct(28)  # x28 = start ticks (Sweep)
@@ -1821,7 +2057,7 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     sweep_done = "_sweep_done"
     asm.label(sweep_lp)
     asm.cmp(24, 22)
-    asm.b_cond("ge", sweep_done)
+    asm.b_cond("hs", sweep_done)
 
     asm.ldr(2, 19, PTR_IN_SWEEP_RC)
     asm.ldr(3, 19, PTR_IN_SWEEP_TH1)
@@ -1851,7 +2087,7 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     # WRITE OUTPUT BINARY & PRINT 17-DIGIT FP64 SUMMARY TO STDOUT
     # ============================================================
     asm.mov(0, 23)  # out_path
-    asm.mov(1, 19)  # out_buf = ws_base
+    emit_ws_addr(asm, 1, OUT_BASE)  # out_buf = ws_base + OUT_BASE
     asm.ldr(2, 19, VAL_OUT_TOTAL_BYTES)
     asm.bl("_write_file")
 
@@ -1918,6 +2154,13 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
 
 
 if __name__ == "__main__":
-    out_bin = ROOT / "dist" / "rust_arm64"
-    meta = build_rust_arm64(out_bin)
+    parser = argparse.ArgumentParser(description="Build raw ARM64 NEON Rust (1987) Mach-O executable.")
+    parser.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=ROOT / "dist" / "rust_arm64",
+        help="Destination path for emitted Mach-O binary.",
+    )
+    args = parser.parse_args()
+    meta = build_rust_arm64(args.out)
     print(json.dumps(meta, indent=2))
