@@ -1,0 +1,57 @@
+{
+  "dataset": "Rust (1987) Harold Zurcher Madison Metro Bus Engine Replacement (Groups 1-4)",
+  "source_url": "https://raw.githubusercontent.com/amrods/zurcher/master/data1234.csv",
+  "upstream_archive": "https://editorialexpress.com/jrust/nfxp.html",
+  "citations": [
+    "Rust, J. (1987). Optimal Replacement of GMC Bus Engines: An Empirical Model of Harold Zurcher. Econometrica, 55(5), 999-1033.",
+    "Hotz, V. J., & Miller, R. A. (1993). Conditional Choice Probabilities and the Estimation of Dynamic Models. Review of Economic Studies, 60(3), 497-529.",
+    "Aguirregabiria, V., & Mira, P. (2010). Dynamic Discrete Choice Structural Models: A Survey. Journal of Econometrics, 156(1), 38-67.",
+    "Iskhakov, F., Lee, J., Rust, J., Schjerning, B., & Seo, K. (2016). Comment on 'Constrained Optimization Approaches to Estimation of Structural Models'. Econometrica, 84(1), 365-370."
+  ],
+  "files": {
+    "zurcher_groups1234.csv": {
+      "bytes": 261824,
+      "sha256": "650d672f38ca3d0fc5416dce1551075ed243fe7f05ed070d505a190810cac63d"
+    },
+    "rust_zurcher.bin": {
+      "bytes": 10288,
+      "sha256": "7fab123c4af5eb8767e212d7737e80e9750c98fb627df31e569eb341926fb3b5"
+    }
+  },
+  "summary": {
+    "raw_rows": 8260,
+    "unique_buses": 104,
+    "monthly_transitions": 8156,
+    "engine_replacements": 60,
+    "mileage_bins": 90,
+    "bin_width_miles": 5000,
+    "max_observed_miles": 388254,
+    "buses_by_group": {
+      "203": 48,
+      "50": 4,
+      "530875": 37,
+      "870": 15
+    },
+    "transition_counts_0_1_2": [
+      2875,
+      5184,
+      97
+    ],
+    "transition_probs": [
+      0.3525012260912212,
+      0.6356056890632663,
+      0.011893084845512505
+    ],
+    "discount_factor_beta": 0.9999,
+    "cost_scale": 0.001,
+    "sweep_grid_points": 500,
+    "sweep_rc_range": [
+      7.5,
+      12.5
+    ],
+    "sweep_th1_range": [
+      1.5,
+      4.0
+    ]
+  }
+}
