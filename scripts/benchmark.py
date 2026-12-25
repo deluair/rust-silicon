@@ -101,38 +101,52 @@ def compute_alternative_ses(inp: dict, rc: float, th1: float) -> dict:
     }
 
 
-def run_binary_trials(exe: pathlib.Path, n_warm: int = 5, n_trials: int = 25) -> tuple[dict, dict]:
+def run_native_interleaved_trials(
+    exes: dict[str, pathlib.Path],
+    n_warm: int = 8,
+    n_trials: int = 35,
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Run interleaved forward/reverse trials across all native binaries to cancel DVFS drift."""
+    items = list(exes.items())
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         out_p = pathlib.Path(tf.name)
     try:
         for _ in range(n_warm):
-            subprocess.run([str(exe), str(BIN_IN), str(out_p)], check=True, capture_output=True)
+            for _name, exe in items:
+                subprocess.run([str(exe), str(BIN_IN), str(out_p)], check=True, capture_output=True)
 
-        mle_ms, hm_ms, sweep_ms, wall_ms = [], [], [], []
-        last_res = None
-        for _ in range(n_trials):
-            t0 = time.perf_counter()
-            subprocess.run([str(exe), str(BIN_IN), str(out_p)], check=True, capture_output=True)
-            wall_ms.append((time.perf_counter() - t0) * 1000.0)
-            last_res = load_output_bin(out_p)
-            mle_ms.append(last_res["ms_mle"])
-            hm_ms.append(last_res["ms_hm"])
-            sweep_ms.append(last_res["ms_sweep"])
-
-        med_sweep = statistics.median(sweep_ms)
-        stats = {
-            "compute_ms_mle_median": statistics.median(mle_ms),
-            "compute_ms_hm_median": statistics.median(hm_ms),
-            "compute_ms_sweep_median": med_sweep,
-            "wall_ms_total_median": statistics.median(wall_ms),
-            "compute_ms_mle_min": min(mle_ms),
-            "compute_ms_sweep_min": min(sweep_ms),
-            "sweep_grid_points_per_sec": 500.0 / (med_sweep / 1000.0),
-            "n_trials": n_trials,
-            "n_e2e_trials": n_trials,
+        rec: dict[str, dict[str, list[float]]] = {
+            name: {"mle": [], "hm": [], "sweep": [], "wall": []} for name, _ in items
         }
-        assert last_res is not None
-        return last_res, stats
+        last_res: dict[str, dict] = {}
+        for trial in range(n_trials):
+            order = items if (trial % 2 == 0) else list(reversed(items))
+            for name, exe in order:
+                t0 = time.perf_counter()
+                subprocess.run([str(exe), str(BIN_IN), str(out_p)], check=True, capture_output=True)
+                rec[name]["wall"].append((time.perf_counter() - t0) * 1000.0)
+                parsed = load_output_bin(out_p)
+                last_res[name] = parsed
+                rec[name]["mle"].append(parsed["ms_mle"])
+                rec[name]["hm"].append(parsed["ms_hm"])
+                rec[name]["sweep"].append(parsed["ms_sweep"])
+
+        stats_out: dict[str, dict] = {}
+        for name, _ in items:
+            med_sweep = statistics.median(rec[name]["sweep"])
+            stats_out[name] = {
+                "compute_ms_mle_median": statistics.median(rec[name]["mle"]),
+                "compute_ms_hm_median": statistics.median(rec[name]["hm"]),
+                "compute_ms_sweep_median": med_sweep,
+                "wall_ms_total_median": statistics.median(rec[name]["wall"]),
+                "compute_ms_mle_min": min(rec[name]["mle"]),
+                "compute_ms_sweep_min": min(rec[name]["sweep"]),
+                "sweep_grid_points_per_sec": 500.0 / (med_sweep / 1000.0),
+                "n_trials": n_trials,
+                "n_e2e_trials": n_trials,
+                "interleaved": True,
+            }
+        return last_res, stats_out
     finally:
         out_p.unlink(missing_ok=True)
 
@@ -440,9 +454,14 @@ def make_chart(
 def main() -> None:
     cpu_brand = detect_cpu_brand()
     inp = load_input_bin(BIN_IN)
-    arm_res, arm_stats = run_binary_trials(ARM_BIN)
-    c_simd_res, c_simd_stats = run_binary_trials(C_SIMD_BIN)
-    c_res, c_stats = run_binary_trials(C_BIN)
+    native_res, native_stats = run_native_interleaved_trials(
+        {"arm": ARM_BIN, "c_simd": C_SIMD_BIN, "c_scalar": C_BIN},
+        n_warm=8,
+        n_trials=35,
+    )
+    arm_res, arm_stats = native_res["arm"], native_stats["arm"]
+    c_simd_res, c_simd_stats = native_res["c_simd"], native_stats["c_simd"]
+    c_res, c_stats = native_res["c_scalar"], native_stats["c_scalar"]
     py_res, py_stats = run_python_trials(inp, n_trials=5, n_e2e_trials=5)
     bin_stats = inspect_binary_stats(ARM_BIN)
     alt_ses = compute_alternative_ses(inp, arm_res["mle_rc"], arm_res["mle_th1"])

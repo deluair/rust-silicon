@@ -181,7 +181,7 @@ static inline void pmul_neon(
     dst[S - 1] = src[S - 1];
 }
 
-static double bellman_step_neon(
+static inline __attribute__((always_inline)) double bellman_step_neon(
     double RC,
     double beta,
     double p0,
@@ -196,7 +196,7 @@ static double bellman_step_neon(
     double *restrict q1,
     double *restrict F,
     double *restrict tmp,
-    double *out_max_F
+    double *restrict out_max_F
 ) {
     float64x2_t v_beta = vdupq_n_f64(beta);
     float64x2_t v_v1 = vdupq_n_f64(-RC);
@@ -314,8 +314,8 @@ static int solve_j_sm_neon(
         float64x2_t va1 = vdupq_n_f64(bp1 * q0[i + 1]);
         float64x2_t va2 = vdupq_n_f64(bp2 * q0[i + 2]);
         float64x2_t r_i = {rhs[i], 1.0};
-        r_i = vfmaq_f64(r_i, va1, yh[i + 1]);
         r_i = vfmaq_f64(r_i, va2, yh[i + 2]);
+        r_i = vfmaq_f64(r_i, va1, yh[i + 1]);
         yh[i] = vdivq_f64(r_i, vdupq_n_f64(d));
     }
 
@@ -351,7 +351,7 @@ static InnerResult solve_nfxp_inner_neon(
     double th1,
     int n_contr,
     int cold_start,
-    const InputHeader *hdr,
+    const InputHeader *restrict hdr,
     const double *restrict n0,
     const double *restrict n1,
     const double *restrict x_vec,

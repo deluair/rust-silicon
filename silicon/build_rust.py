@@ -378,9 +378,10 @@ def _emit_inline_exp_2x2d(
     asm.fmls_2d(xa, t0, r_ln2_lo)
     asm.fmls_2d(xb, t1, r_ln2_lo)
 
-    # Interleaved degree-12 Horner polynomial across both NEON chains
+    # Interleaved degree-12 Horner polynomial across both NEON chains (alternating pairs, zero copy-back)
     asm.ldr_q_lit(t2, "v_ec12")
     asm.orr_v16b(t3, t2, t2)
+    cur_a, cur_b, nxt_a, nxt_b = t2, t3, t4, t5
     for cname in (
         "v_ec11",
         "v_ec10",
@@ -393,21 +394,22 @@ def _emit_inline_exp_2x2d(
         "v_ec3",
         "v_ec2",
     ):
-        asm.ldr_q_lit(t4, cname)
-        asm.orr_v16b(t5, t4, t4)
-        asm.fmla_2d(t4, xa, t2)
-        asm.fmla_2d(t5, xb, t3)
-        asm.orr_v16b(t2, t4, t4)
-        asm.orr_v16b(t3, t5, t5)
+        asm.ldr_q_lit(nxt_a, cname)
+        asm.orr_v16b(nxt_b, nxt_a, nxt_a)
+        asm.fmla_2d(nxt_a, xa, cur_a)
+        asm.fmla_2d(nxt_b, xb, cur_b)
+        cur_a, cur_b, nxt_a, nxt_b = nxt_a, nxt_b, cur_a, cur_b
     # Final two Horner steps with hoisted r_one (no literal load!)
-    asm.orr_v16b(t4, r_one, r_one)
-    asm.orr_v16b(t5, r_one, r_one)
-    asm.fmla_2d(t4, xa, t2)
-    asm.fmla_2d(t5, xb, t3)
-    asm.orr_v16b(t2, r_one, r_one)
-    asm.orr_v16b(t3, r_one, r_one)
-    asm.fmla_2d(t2, xa, t4)
-    asm.fmla_2d(t3, xb, t5)
+    asm.orr_v16b(nxt_a, r_one, r_one)
+    asm.orr_v16b(nxt_b, r_one, r_one)
+    asm.fmla_2d(nxt_a, xa, cur_a)
+    asm.fmla_2d(nxt_b, xb, cur_b)
+    cur_a, cur_b, nxt_a, nxt_b = nxt_a, nxt_b, cur_a, cur_b
+    asm.orr_v16b(nxt_a, r_one, r_one)
+    asm.orr_v16b(nxt_b, r_one, r_one)
+    asm.fmla_2d(nxt_a, xa, cur_a)
+    asm.fmla_2d(nxt_b, xb, cur_b)
+    cur_a, cur_b = nxt_a, nxt_b
 
     # Scale by 2^k and zero underflows
     asm.fcvtns_2d(t0, t0)
@@ -416,8 +418,8 @@ def _emit_inline_exp_2x2d(
     asm.add_2d(t1, t1, r_bias)
     asm.shl_2d(t0, t0, 52)
     asm.shl_2d(t1, t1, 52)
-    asm.fmul_2d(xa, t2, t0)
-    asm.fmul_2d(xb, t3, t1)
+    asm.fmul_2d(xa, cur_a, t0)
+    asm.fmul_2d(xb, cur_b, t1)
     asm.and_v16b(xa, xa, t6)
     asm.and_v16b(xb, xb, t7)
 
@@ -467,22 +469,22 @@ def _emit_inline_log_2x2d(
 
     asm.ldr_q_lit(t2, "v_lc19")
     asm.orr_v16b(t3, t2, t2)
+    cur_a, cur_b, nxt_a, nxt_b = t2, t3, t4, t5
     for cname in ("v_lc17", "v_lc15", "v_lc13", "v_lc11", "v_lc9", "v_lc7", "v_lc5", "v_lc3"):
-        asm.ldr_q_lit(t4, cname)
-        asm.orr_v16b(t5, t4, t4)
-        asm.fmla_2d(t4, t6, t2)
-        asm.fmla_2d(t5, t7, t3)
-        asm.orr_v16b(t2, t4, t4)
-        asm.orr_v16b(t3, t5, t5)
-    asm.orr_v16b(t4, r_one, r_one)
-    asm.orr_v16b(t5, r_one, r_one)
-    asm.fmla_2d(t4, t6, t2)
-    asm.fmla_2d(t5, t7, t3)
+        asm.ldr_q_lit(nxt_a, cname)
+        asm.orr_v16b(nxt_b, nxt_a, nxt_a)
+        asm.fmla_2d(nxt_a, t6, cur_a)
+        asm.fmla_2d(nxt_b, t7, cur_b)
+        cur_a, cur_b, nxt_a, nxt_b = nxt_a, nxt_b, cur_a, cur_b
+    asm.orr_v16b(nxt_a, r_one, r_one)
+    asm.orr_v16b(nxt_b, r_one, r_one)
+    asm.fmla_2d(nxt_a, t6, cur_a)
+    asm.fmla_2d(nxt_b, t7, cur_b)
 
     asm.fmul_2d(xa, xa, r_two)
     asm.fmul_2d(xb, xb, r_two)
-    asm.fmul_2d(xa, xa, t4)  # lnm_a
-    asm.fmul_2d(xb, xb, t5)  # lnm_b
+    asm.fmul_2d(xa, xa, nxt_a)  # lnm_a
+    asm.fmul_2d(xb, xb, nxt_b)  # lnm_b
 
     asm.scvtf_2d(t0, t0)
     asm.scvtf_2d(t1, t1)
@@ -567,10 +569,8 @@ def emit_bellman_step_subroutine(asm: Arm64Asm) -> None:
     asm.fsub_2d(11, 13, 11)  # v0_b
     asm.fmax_2d(14, 10, 9)  # m_a
     asm.fmax_2d(15, 11, 9)  # m_b
-    asm.fsub_2d(0, 10, 9)  # v0_a - v1
-    asm.fsub_2d(1, 11, 9)  # v0_b - v1
-    asm.fabs_2d(0, 0)
-    asm.fabs_2d(1, 1)
+    asm.fabd_2d(0, 10, 9)  # |v0_a - v1|
+    asm.fabd_2d(1, 11, 9)  # |v0_b - v1|
     asm.fneg_2d(0, 0)  # -|v0_a - v1|
     asm.fneg_2d(1, 1)  # -|v0_b - v1|
     _emit_inline_exp_2x2d(asm, 0, 1, 16, 17, 18, 19, 20, 21, 2, 3, 4, 5, 6, 7, 24, 25)
@@ -591,8 +591,7 @@ def emit_bellman_step_subroutine(asm: Arm64Asm) -> None:
     asm.fmul_2d(12, 8, 12)
     asm.fsub_2d(10, 12, 10)  # v0
     asm.fmax_2d(14, 10, 9)  # m
-    asm.fsub_2d(0, 10, 9)
-    asm.fabs_2d(0, 0)
+    asm.fabd_2d(0, 10, 9)
     asm.fneg_2d(0, 0)
     asm.bl("_exp_2d")
     asm.fadd_2d(0, 0, 20)
@@ -618,10 +617,8 @@ def emit_bellman_step_subroutine(asm: Arm64Asm) -> None:
     asm.fcmge_2d(27, 11, 9)  # mask_b: v0_b >= v1
     asm.fmax_2d(14, 10, 9)  # m_a
     asm.fmax_2d(15, 11, 9)  # m_b
-    asm.fsub_2d(0, 10, 9)
-    asm.fsub_2d(1, 11, 9)
-    asm.fabs_2d(0, 0)
-    asm.fabs_2d(1, 1)
+    asm.fabd_2d(0, 10, 9)
+    asm.fabd_2d(1, 11, 9)
     asm.fneg_2d(0, 0)
     asm.fneg_2d(1, 1)
     _emit_inline_exp_2x2d(asm, 0, 1, 16, 17, 18, 19, 20, 21, 2, 3, 4, 5, 6, 7, 24, 25)
@@ -662,8 +659,7 @@ def emit_bellman_step_subroutine(asm: Arm64Asm) -> None:
     asm.fsub_2d(10, 12, 10)  # v0
     asm.fcmge_2d(26, 10, 9)  # mask: v0 >= v1
     asm.fmax_2d(14, 10, 9)  # m
-    asm.fsub_2d(0, 10, 9)
-    asm.fabs_2d(0, 0)
+    asm.fabd_2d(0, 10, 9)
     asm.fneg_2d(0, 0)
     asm.bl("_exp_2d")
     asm.orr_v16b(28, 0, 0)  # em
@@ -685,18 +681,21 @@ def emit_bellman_step_subroutine(asm: Arm64Asm) -> None:
     emit_ws_addr(asm, 1, WS_TMP)
     asm.bl("_pmul_neon")
 
-    # Pass 2: Te = tmp - pw0; F = e - Te; track max|F|; optionally update e = Te
+    # Pass 2: Te = tmp - pw0; F = e - Te; track max|F|; optionally update e = Te (hoisted branch!)
     emit_ws_addr(asm, 24, WS_TMP)
     emit_ws_addr(asm, 25, WS_E)
     emit_ws_addr(asm, 26, WS_F)
     asm.ldr_d(10, 24, 0)  # d10 = pw0
     asm.dup_2d_elem0(11, 10)  # v11 = [pw0, pw0]
-    asm.eor_v16b(12, 12, 12)  # v12 = max|F| accumulator [0.0, 0.0]
+    asm.movi_2d_zero(12)  # v12 = max|F| accumulator [0.0, 0.0]
     asm.lsr_imm(13, 21, 1)
 
-    pass2 = "_bstep_p2"
-    skip_upd = "_bstep_no_upd"
-    asm.label(pass2)
+    pass2_noupd = "_bstep_p2_noupd"
+    pass2_upd = "_bstep_p2_upd"
+    done_upd = "_bstep_done_upd"
+    asm.cbz(28, pass2_noupd)
+
+    asm.label(pass2_upd)
     asm.ldr_q_post(0, 24, 16)  # PW[i..i+1]
     asm.ldr_q(1, 25, 0)  # e[i..i+1]
     asm.fsub_2d(2, 0, 11)  # Te = PW - pw0
@@ -704,19 +703,25 @@ def emit_bellman_step_subroutine(asm: Arm64Asm) -> None:
     asm.str_q_post(3, 26, 16)
     asm.fabs_2d(4, 3)
     asm.fmax_2d(12, 12, 4)
-    asm.cbz(28, skip_upd)
-    asm.str_q(2, 25, 0)
-    asm.label(skip_upd)
-    asm.add_imm(25, 25, 16)
+    asm.str_q_post(2, 25, 16)
     asm.subs_imm(13, 13, 1)
-    asm.b_cond("ne", pass2)
-
-    # If updated e, enforce exact e[0] = 0.0
-    done_upd = "_bstep_done_upd"
-    asm.cbz(28, done_upd)
+    asm.b_cond("ne", pass2_upd)
+    # Enforce exact e[0] = 0.0
     emit_ws_addr(asm, 25, WS_E)
-    asm.ldr_d_lit(0, "k_zero")
+    asm.movi_2d_zero(0)
     asm.str_d(0, 25, 0)
+    asm.b(done_upd)
+
+    asm.label(pass2_noupd)
+    asm.ldr_q_post(0, 24, 16)  # PW[i..i+1]
+    asm.ldr_q_post(1, 25, 16)  # e[i..i+1]
+    asm.fsub_2d(2, 0, 11)  # Te = PW - pw0
+    asm.fsub_2d(3, 1, 2)  # F = e - Te
+    asm.str_q_post(3, 26, 16)
+    asm.fabs_2d(4, 3)
+    asm.fmax_2d(12, 12, 4)
+    asm.subs_imm(13, 13, 1)
+    asm.b_cond("ne", pass2_noupd)
     asm.label(done_upd)
 
     # Return d0 = pw0, d1 = max_abs_F
@@ -784,10 +789,9 @@ def emit_solve_j_sm_subroutine(asm: Arm64Asm) -> None:
     asm.dup_2d_elem0(3, 3)
     asm.fadd_d(6, 18, 19)  # bp1 + bp2
     asm.fmul_d(6, 6, 0)  # a1 = (bp1 + bp2) * q0[S-1]  (d0 still = q0[S-1]!)
-    asm.dup_2d_elem0(6, 6)
     asm.ldr_d_reg_lsl3(4, 24, 4)  # rhs[S-2]
     asm.ins_d_from_d0(4, 1, 20)  # [rhs[S-2], 1.0]
-    asm.fmla_2d(4, 6, 21)  # [rhs[S-2], 1] + a1 * yh[S-1]
+    asm.fmla_2d_elem0(4, 21, 6)  # [rhs[S-2], 1] + a1 * yh[S-1]
     asm.fdiv_2d(22, 4, 3)  # v22 = yh[S-2]
     asm.sub_imm(6, 6, 16)
     asm.str_q(22, 6, 0)
@@ -803,14 +807,12 @@ def emit_solve_j_sm_subroutine(asm: Arm64Asm) -> None:
     asm.fmsub_d(3, 17, 5, 20)  # d = 1 - bp0 * q0[i]
     asm.dup_2d_elem0(3, 3)
     asm.fmul_d(6, 18, 0)  # a1 = bp1 * q0[i+1]
-    asm.dup_2d_elem0(6, 6)
     asm.fmul_d(23, 19, 7)  # a2 = bp2 * q0[i+2]
-    asm.dup_2d_elem0(23, 23)
 
     asm.ldr_d_reg_lsl3(4, 24, 4)  # rhs[i]
     asm.ins_d_from_d0(4, 1, 20)  # [rhs[i], 1.0]
-    asm.fmla_2d(4, 6, 22)  # + a1 * yh[i+1]
-    asm.fmla_2d(4, 23, 21)  # + a2 * yh[i+2]
+    asm.fmla_2d_elem0(4, 21, 23)  # + a2 * yh[i+2] (already ready; off critical path!)
+    asm.fmla_2d_elem0(4, 22, 6)  # + a1 * yh[i+1] (critical path from previous fdiv)
     asm.fdiv_2d(4, 4, 3)  # yh[i]
 
     asm.sub_imm(6, 6, 16)
@@ -831,18 +833,15 @@ def emit_solve_j_sm_subroutine(asm: Arm64Asm) -> None:
     asm.ldr_d(1, 2, 8)  # q0[1]
     asm.ldr_d(4, 2, 16)  # q0[2]
     asm.fmul_d(0, 17, 0)
-    asm.dup_2d_elem0(0, 0)
     asm.fmul_d(1, 18, 1)
-    asm.dup_2d_elem0(1, 1)
     asm.fmul_d(4, 19, 4)
-    asm.dup_2d_elem0(4, 4)
 
     asm.ldr_q(5, 3, 0)  # yh[0]
     asm.ldr_q(6, 3, 16)  # yh[1]
     asm.ldr_q(7, 3, 32)  # yh[2]
-    asm.fmul_2d(5, 5, 0)
-    asm.fmla_2d(5, 6, 1)
-    asm.fmla_2d(5, 7, 4)  # v5 = [ry, rh]
+    asm.fmul_2d_elem0(5, 5, 0)
+    asm.fmla_2d_elem0(5, 6, 1)
+    asm.fmla_2d_elem0(5, 7, 4)  # v5 = [ry, rh]
 
     # alpha = ry / (1.0 + rh) with singularity/finiteness guard
     asm.dup_2d_elem1(6, 5)  # d6 = rh
@@ -921,7 +920,7 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
     skip_zero = "_inner_no_zero"
     asm.cbz(25, skip_zero)
     emit_ws_addr(asm, 2, WS_E)
-    asm.eor_v16b(0, 0, 0)
+    asm.movi_2d_zero(0)
     asm.lsr_imm(4, 21, 1)
     z_loop = "_inner_z_loop"
     asm.label(z_loop)
@@ -944,14 +943,13 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
     asm.b_cond("ne", contr_loop)
     asm.label(contr_done)
 
-    # 4. Banded Sherman-Morrison Newton-Kantorovich phase
+    # 4. Banded Sherman-Morrison Newton-Kantorovich phase (single-branch bottom-tested loop)
     asm.movz(26, 0)  # x26 = nk_used
     asm.ldr(27, 20, IN_MAX_NK)  # x27 = max_nk
     nk_loop = "_inner_nk_loop"
     nk_done = "_inner_nk_done"
+    asm.cbz(27, nk_done)
     asm.label(nk_loop)
-    asm.cmp(26, 27)
-    asm.b_cond("hs", nk_done)
     asm.fmov_d(0, 8)
     asm.movz(0, 0)  # update_e = 0 (compute F, q0)
     asm.bl("_bellman_step")
@@ -976,11 +974,12 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
     asm.b_cond("ne", e_upd)
     # Enforce e[0] = 0.0
     emit_ws_addr(asm, 2, WS_E)
-    asm.ldr_d_lit(0, "k_zero")
+    asm.movi_2d_zero(0)
     asm.str_d(0, 2, 0)
 
     asm.add_imm(26, 26, 1)
-    asm.b(nk_loop)
+    asm.cmp(26, 27)
+    asm.b_cond("lo", nk_loop)
     asm.label(nk_done)
 
     # 5. Final exact Bellman evaluation for consistent W[], q0[], q1[], pw0
@@ -1000,7 +999,7 @@ def emit_solve_nfxp_inner_subroutine(asm: Arm64Asm) -> None:
     asm.dup_2d_elem0(4, 4)  # v4 = beta
     asm.fneg_d(5, 8)
     asm.dup_2d_elem0(5, 5)  # v5 = v1 = -RC
-    asm.eor_v16b(6, 6, 6)  # v6 = LL accumulator
+    asm.movi_2d_zero(6)  # v6 = LL accumulator
 
     asm.ldr(2, 19, PTR_IN_N0)
     asm.ldr(3, 19, PTR_IN_N1)
@@ -1602,11 +1601,11 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
 
     # --- NEON 2D Score (g1, g2) and Expected Fisher Info (H11, H12, H22) ---
     # v16 = g1, v17 = g2, v18 = H11, v19 = H12, v20 = H22
-    asm.eor_v16b(16, 16, 16)
-    asm.eor_v16b(17, 17, 17)
-    asm.eor_v16b(18, 18, 18)
-    asm.eor_v16b(19, 19, 19)
-    asm.eor_v16b(20, 20, 20)
+    asm.movi_2d_zero(16)
+    asm.movi_2d_zero(17)
+    asm.movi_2d_zero(18)
+    asm.movi_2d_zero(19)
+    asm.movi_2d_zero(20)
     asm.ldr_d(21, 20, IN_BETA)
     asm.dup_2d_elem0(21, 21)  # v21 = beta
     asm.ldr_d(22, 20, IN_COST_SCALE)
@@ -1800,7 +1799,7 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
 
     asm.ldr(2, 19, PTR_OUT_EV)
     emit_ws_addr(asm, 3, WS_TMP)
-    asm.eor_v16b(4, 4, 4)
+    asm.movi_2d_zero(4)
     asm.lsr_imm(5, 21, 1)
     bres_p2 = "_bres_p2"
     asm.label(bres_p2)
@@ -1860,12 +1859,21 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     hm_nr_done = "_hm_nr_done"
     asm.label(hm_nr_lp)
     # Accumulators: v10 = LL, v11 = g1, v12 = g2, v13 = H11, v14 = H12, v15 = H22
-    asm.eor_v16b(10, 10, 10)
-    asm.eor_v16b(11, 11, 11)
-    asm.eor_v16b(12, 12, 12)
-    asm.eor_v16b(13, 13, 13)
-    asm.eor_v16b(14, 14, 14)
-    asm.eor_v16b(15, 15, 15)
+    asm.movi_2d_zero(10)
+    asm.movi_2d_zero(11)
+    asm.movi_2d_zero(12)
+    asm.movi_2d_zero(13)
+    asm.movi_2d_zero(14)
+    asm.movi_2d_zero(15)
+
+    # Hoist loop-invariant vectors into v21..v23, v26 (all untouched by _exp_2d/_log_2d)
+    asm.ldr_d(0, 20, IN_COST_SCALE)
+    asm.fmul_d(1, 0, 9)
+    asm.dup_2d_elem0(21, 1)  # v21 = cost_scale * th1
+    asm.dup_2d_elem0(22, 0)  # v22 = cost_scale
+    asm.fneg_d(4, 8)
+    asm.dup_2d_elem0(23, 4)  # v23 = -RC
+    asm.movi_2d_zero(26)  # v26 = 0.0
 
     asm.ldr(25, 19, PTR_IN_N0)
     asm.ldr(26, 19, PTR_IN_N1)
@@ -1876,24 +1884,15 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     hm_s_lp = "_hm_s_lp"
     asm.label(hm_s_lp)
     # diff = -RC + (cost_scale * th1) * x - beta * dEV_hm
-    asm.ldr_d(0, 20, IN_COST_SCALE)
-    asm.fmul_d(1, 0, 9)
-    asm.dup_2d_elem0(2, 1)  # cost_scale * th1
-    asm.dup_2d_elem0(3, 0)  # cost_scale
-    asm.fneg_d(4, 8)
-    asm.dup_2d_elem0(4, 4)  # -RC
     asm.ldr_d(5, 20, IN_BETA)
     asm.dup_2d_elem0(5, 5)  # beta
-
     asm.ldr_q_post(6, 12, 16)  # x
     asm.ldr_q_post(7, 27, 16)  # dEV_hm
-    asm.fmla_2d(4, 2, 6)  # -RC + cost_scale * th1 * x
-    asm.fmls_2d(4, 5, 7)  # v4 = diff
-    asm.fmul_2d(24, 3, 6)  # v24 = z2 = cost_scale * x  (Wait: v24 is caller-saved, preserved? Check!)
-    # Save v4 (diff) and v24 (cost_scale * x) across _exp_2d/_log_2d?
-    # Note: _exp_2d/_log_2d ONLY touch v0..v7, v16..v20! So v21..v31 are COMPLETELY UNTOUCHED!
-    asm.orr_v16b(25, 4, 4)  # v25 = diff
-    asm.eor_v16b(26, 26, 26)  # v26 = 0.0
+    asm.orr_v16b(25, 23, 23)  # v25 = -RC
+    asm.fmla_2d(25, 21, 6)  # -RC + cost_scale * th1 * x
+    asm.fmls_2d(25, 5, 7)  # v25 = diff
+    asm.fmul_2d(24, 22, 6)  # v24 = z2 = cost_scale * x
+    # Note: _exp_2d/_log_2d ONLY touch v0..v6, v16..v20; v21..v31 are COMPLETELY UNTOUCHED!
     asm.fmax_2d(27, 25, 26)  # v27 = md = max(0, diff)
 
     # e0 = exp(-md)
@@ -2025,7 +2024,7 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     emit_ws_addr(asm, 3, WS_E)  # e[] still holds EV_mle - EV_mle[0]!
     asm.ldr_d(0, 2, 0)
     asm.dup_2d_elem0(0, 0)
-    asm.eor_v16b(4, 4, 4)
+    asm.movi_2d_zero(4)
     asm.lsr_imm(5, 21, 1)
     hm_fd_cmp = "_hm_fd_cmp"
     asm.label(hm_fd_cmp)
@@ -2055,9 +2054,8 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.movz(25, 0)  # x25 = sweep_nk_total
     sweep_lp = "_sweep_lp"
     sweep_done = "_sweep_done"
+    asm.cbz(22, sweep_done)
     asm.label(sweep_lp)
-    asm.cmp(24, 22)
-    asm.b_cond("hs", sweep_done)
 
     asm.ldr(2, 19, PTR_IN_SWEEP_RC)
     asm.ldr(3, 19, PTR_IN_SWEEP_TH1)
@@ -2074,7 +2072,8 @@ def build_rust_arm64(out_path: pathlib.Path) -> dict:
     asm.str_d_reg_lsl3(1, 3, 24)  # sweep_ev0[k]
 
     asm.add_imm(24, 24, 1)
-    asm.b(sweep_lp)
+    asm.cmp(24, 22)
+    asm.b_cond("lo", sweep_lp)
     asm.label(sweep_done)
 
     asm.isb()

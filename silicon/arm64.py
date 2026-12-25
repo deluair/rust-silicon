@@ -759,6 +759,10 @@ class Arm64Asm:
         defgh = imm8 & 0x1F
         self.emit(0x4F00E400 | (abc << 16) | (defgh << 5) | _check_reg(vd))
 
+    def movi_2d_zero(self, vd: int) -> None:
+        """MOVI Vd.2D, #0 (canonical Apple Silicon zero-dependency 128-bit NEON zero idiom)."""
+        self.emit(0x6F00E400 | _check_reg(vd))
+
     def dup_v8h_gp(self, vd: int, rn: int) -> None:
         """DUP Vd.8H, Wn (broadcast 16-bit GP value across 8 int16 lanes)."""
         self.emit(0x4E020C00 | (_check_reg(rn) << 5) | _check_reg(vd))
@@ -820,9 +824,17 @@ class Arm64Asm:
         """FSUB Vd.2D, Vn.2D, Vm.2D"""
         self.emit(0x4EE0D400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
+    def fabd_2d(self, vd: int, vn: int, vm: int) -> None:
+        """FABD Vd.2D, Vn.2D, Vm.2D (|Vn - Vm| in one 128-bit NEON instruction)."""
+        self.emit(0x6EE0D400 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
     def fmul_2d(self, vd: int, vn: int, vm: int) -> None:
         """FMUL Vd.2D, Vn.2D, Vm.2D"""
         self.emit(0x6E60DC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmul_2d_elem0(self, vd: int, vn: int, vm: int) -> None:
+        """FMUL Vd.2D, Vn.2D, Vm.D[0] (2-wide FP64 multiply by scalar lane 0)."""
+        self.emit(0x4FC09000 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def fdiv_2d(self, vd: int, vn: int, vm: int) -> None:
         """FDIV Vd.2D, Vn.2D, Vm.2D"""
@@ -831,6 +843,10 @@ class Arm64Asm:
     def fmla_2d(self, vd: int, vn: int, vm: int) -> None:
         """FMLA Vd.2D, Vn.2D, Vm.2D (2-wide FP64 SIMD fused multiply-accumulate)."""
         self.emit(0x4E60CC00 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
+
+    def fmla_2d_elem0(self, vd: int, vn: int, vm: int) -> None:
+        """FMLA Vd.2D, Vn.2D, Vm.D[0] (2-wide FP64 FMA by scalar lane 0)."""
+        self.emit(0x4FC01000 | (_check_reg(vm) << 16) | (_check_reg(vn) << 5) | _check_reg(vd))
 
     def fsqrt_2d(self, vd: int, vn: int) -> None:
         """FSQRT Vd.2D, Vn.2D"""
